@@ -13,7 +13,7 @@ optdepends=(
 	'vpl-gpu-rt: Intel oneVPL GPU runtime for modern Intel GPUs (12th Gen / Arc+)'
 	'intel-media-driver: Intel VA-API (iHD) driver required by QSV on Linux'
 )
-source=("$pkgname::git+$url.git")
+source=("$pkgname::git+$url.git#tag=v$pkgver")
 sha256sums=('SKIP')
 
 build() {

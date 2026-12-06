@@ -28,9 +28,6 @@ Tracked edge cases and intentional trade-offs identified during pre-release code
 
 ## Packaging & Tests
 
-- **Arch `PKGBUILD` tracks `main` HEAD under static `pkgver=1.0.0`** (`arch/PKGBUILD`):
-  Left unpinned while iterating before the initial release. Pin `#tag=v$pkgver` (after tagging `v1.0.0`) or add a `pkgver()` function for rolling `-git` builds once live Intel GPU testing is complete.
-
 - **Tests require QSV-enabled FFmpeg** (`tests/test_qsv.c`, `alloc_ctx`):
   `test_qsv` fails if FFmpeg was built without `av1_qsv`/`hevc_qsv`. Revisit with a graceful skip if CI/packaging ever targets FFmpeg builds without `libvpl`/`libmfx`.
 
