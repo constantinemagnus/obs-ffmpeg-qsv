@@ -1,12 +1,11 @@
 #include <assert.h>
-#include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <obs.h>
 #include <obs-module.h>
-#include <obs-nix-platform.h>
+#include <util/platform.h>
 #include <util/text-lookup.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/dict.h>
@@ -73,11 +72,17 @@ static void test_options_parser(void)
 
 static void test_presets_and_formats(void)
 {
-	CHECK_STR(qsv_preset_to_ffmpeg("low"), "veryfast");
-	CHECK_STR(qsv_preset_to_ffmpeg("LOW"), "veryfast");
+	CHECK_STR(qsv_preset_to_ffmpeg("veryfast"), "veryfast");
+	CHECK_STR(qsv_preset_to_ffmpeg("faster"), "faster");
+	CHECK_STR(qsv_preset_to_ffmpeg("fast"), "fast");
 	CHECK_STR(qsv_preset_to_ffmpeg("medium"), "medium");
+	CHECK_STR(qsv_preset_to_ffmpeg("slow"), "slow");
+	CHECK_STR(qsv_preset_to_ffmpeg("slower"), "slower");
+	CHECK_STR(qsv_preset_to_ffmpeg("veryslow"), "veryslow");
+	CHECK_STR(qsv_preset_to_ffmpeg("low"), "veryfast");
 	CHECK_STR(qsv_preset_to_ffmpeg("high"), "veryslow");
-	CHECK_STR(qsv_preset_to_ffmpeg("HIGH"), "veryslow");
+	CHECK_STR(qsv_preset_to_ffmpeg("TU1"), "veryslow");
+	CHECK_STR(qsv_preset_to_ffmpeg("TU7"), "veryfast");
 	CHECK_STR(qsv_preset_to_ffmpeg(""), "medium");
 	CHECK_STR(qsv_preset_to_ffmpeg(NULL), "medium");
 	CHECK_STR(qsv_preset_to_ffmpeg("unknown"), "medium");
@@ -166,7 +171,10 @@ static void test_codec_configuration(enum qsv_codec_type codec_type, const char 
 		CHECK(av_opt_get_int(ctx->priv_data, "preset", 0, &val) == 0);
 		CHECK(val == 7); /* veryfast */
 		CHECK(av_opt_get_int(ctx->priv_data, "profile", 0, &val) == 0);
-		CHECK(val == 1); /* main */
+		if (codec_type == QSV_CODEC_HEVC)
+			CHECK(val == 1); /* main */
+		else
+			CHECK(val == 0); /* unknown/auto left untouched for av1_qsv */
 
 		obs_data_release(s);
 		avcodec_free_context(&ctx);
@@ -280,7 +288,7 @@ static void test_codec_configuration(enum qsv_codec_type codec_type, const char 
 		if (codec_type == QSV_CODEC_HEVC)
 			CHECK(prof == 2); /* main10 */
 		else
-			CHECK(prof == 1); /* main */
+			CHECK(prof == 0); /* unknown/auto left untouched for av1_qsv */
 
 		if (codec_type == QSV_CODEC_HEVC) {
 			/* Explicit main10 profile selection */
@@ -397,10 +405,14 @@ static void verify_encoder_ui(const char *id, const char *expected_name, const c
 
 	CHECK(rc_p && br_p && mbr_p && cqp_p && icq_p && preset_p && keyint_p && bf_p && opts_p);
 	CHECK(obs_property_list_item_count(rc_p) == 4);
-	CHECK(obs_property_list_item_count(preset_p) == 3);
-	CHECK_STR(obs_property_list_item_string(preset_p, 0), "low");
-	CHECK_STR(obs_property_list_item_string(preset_p, 1), "medium");
-	CHECK_STR(obs_property_list_item_string(preset_p, 2), "high");
+	CHECK(obs_property_list_item_count(preset_p) == 7);
+	CHECK_STR(obs_property_list_item_string(preset_p, 0), "veryslow");
+	CHECK_STR(obs_property_list_item_string(preset_p, 1), "slower");
+	CHECK_STR(obs_property_list_item_string(preset_p, 2), "slow");
+	CHECK_STR(obs_property_list_item_string(preset_p, 3), "medium");
+	CHECK_STR(obs_property_list_item_string(preset_p, 4), "fast");
+	CHECK_STR(obs_property_list_item_string(preset_p, 5), "faster");
+	CHECK_STR(obs_property_list_item_string(preset_p, 6), "veryfast");
 	CHECK(obs_property_int_max(cqp_p) == max_cqp);
 	CHECK(obs_property_int_max(icq_p) == 51);
 
@@ -446,25 +458,22 @@ static void verify_encoder_ui(const char *id, const char *expected_name, const c
 
 static void test_plugin_exports_and_locale(void)
 {
-	/* Verify compiled .so loads cleanly and exports every required OBS module symbol */
-	void *handle = dlopen(QSV_TEST_PLUGIN_PATH, RTLD_NOW | RTLD_LOCAL);
-	if (!handle) {
-		fprintf(stderr, "dlopen error: %s\n", dlerror());
-	}
+	/* Verify compiled plugin loads cleanly and exports every required OBS module symbol */
+	void *handle = os_dlopen(QSV_TEST_PLUGIN_PATH);
 	CHECK(handle != NULL);
 	if (handle) {
 		uint32_t (*mod_ver)(void) = NULL;
 		const char *(*mod_name)(void) = NULL;
 		const char *(*mod_desc)(void) = NULL;
-		*(void **)(&mod_ver) = dlsym(handle, "obs_module_ver");
-		*(void **)(&mod_name) = dlsym(handle, "obs_module_name");
-		*(void **)(&mod_desc) = dlsym(handle, "obs_module_description");
+		*(void **)(&mod_ver) = os_dlsym(handle, "obs_module_ver");
+		*(void **)(&mod_name) = os_dlsym(handle, "obs_module_name");
+		*(void **)(&mod_desc) = os_dlsym(handle, "obs_module_description");
 
 		CHECK(mod_ver != NULL);
-		CHECK(dlsym(handle, "obs_module_set_pointer") != NULL);
-		CHECK(dlsym(handle, "obs_module_load") != NULL);
-		CHECK(dlsym(handle, "obs_module_set_locale") != NULL);
-		CHECK(dlsym(handle, "obs_module_free_locale") != NULL);
+		CHECK(os_dlsym(handle, "obs_module_set_pointer") != NULL);
+		CHECK(os_dlsym(handle, "obs_module_load") != NULL);
+		CHECK(os_dlsym(handle, "obs_module_set_locale") != NULL);
+		CHECK(os_dlsym(handle, "obs_module_free_locale") != NULL);
 		CHECK(mod_name != NULL);
 		CHECK(mod_desc != NULL);
 
@@ -473,7 +482,7 @@ static void test_plugin_exports_and_locale(void)
 		if (mod_name)
 			CHECK_STR(mod_name(), "FFmpeg QuickSync AV1/HEVC");
 
-		dlclose(handle);
+		os_dlclose(handle);
 	}
 
 	/* Verify en-US.ini parses cleanly and contains all required keys */
@@ -491,9 +500,13 @@ static void test_plugin_exports_and_locale(void)
 		CHECK(text_lookup_getstr(lookup, "CQPQuality", &out));
 		CHECK(text_lookup_getstr(lookup, "ICQQuality", &out));
 		CHECK(text_lookup_getstr(lookup, "Preset", &out));
-		CHECK(text_lookup_getstr(lookup, "Preset.Low", &out));
+		CHECK(text_lookup_getstr(lookup, "Preset.VerySlow", &out));
+		CHECK(text_lookup_getstr(lookup, "Preset.Slower", &out));
+		CHECK(text_lookup_getstr(lookup, "Preset.Slow", &out));
 		CHECK(text_lookup_getstr(lookup, "Preset.Medium", &out));
-		CHECK(text_lookup_getstr(lookup, "Preset.High", &out));
+		CHECK(text_lookup_getstr(lookup, "Preset.Fast", &out));
+		CHECK(text_lookup_getstr(lookup, "Preset.Faster", &out));
+		CHECK(text_lookup_getstr(lookup, "Preset.VeryFast", &out));
 		CHECK(text_lookup_getstr(lookup, "Profile", &out));
 		CHECK(text_lookup_getstr(lookup, "Profile.Main", &out));
 		CHECK(text_lookup_getstr(lookup, "Profile.Main10", &out));
@@ -554,10 +567,14 @@ static void verify_encoder_info_ui(const struct obs_encoder_info *info, const ch
 	CHECK_STR(obs_property_list_item_string(rc_p, 1), "VBR");
 	CHECK_STR(obs_property_list_item_string(rc_p, 2), "CQP");
 	CHECK_STR(obs_property_list_item_string(rc_p, 3), "ICQ");
-	CHECK(obs_property_list_item_count(preset_p) == 3);
-	CHECK_STR(obs_property_list_item_string(preset_p, 0), "low");
-	CHECK_STR(obs_property_list_item_string(preset_p, 1), "medium");
-	CHECK_STR(obs_property_list_item_string(preset_p, 2), "high");
+	CHECK(obs_property_list_item_count(preset_p) == 7);
+	CHECK_STR(obs_property_list_item_string(preset_p, 0), "veryslow");
+	CHECK_STR(obs_property_list_item_string(preset_p, 1), "slower");
+	CHECK_STR(obs_property_list_item_string(preset_p, 2), "slow");
+	CHECK_STR(obs_property_list_item_string(preset_p, 3), "medium");
+	CHECK_STR(obs_property_list_item_string(preset_p, 4), "fast");
+	CHECK_STR(obs_property_list_item_string(preset_p, 5), "faster");
+	CHECK_STR(obs_property_list_item_string(preset_p, 6), "veryfast");
 	CHECK(obs_property_int_max(cqp_p) == max_cqp);
 	CHECK(obs_property_int_max(icq_p) == 51);
 	CHECK(obs_property_int_min(bf_p) == 0 && obs_property_int_max(bf_p) == 7);

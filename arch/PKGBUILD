@@ -5,17 +5,19 @@ pkgver=1.0.0
 pkgrel=1
 pkgdesc='FFmpeg Intel Quick Sync Video AV1 and HEVC encoder plugin for OBS Studio'
 arch=('x86_64')
-url='https://github.com/obsproject/obs-studio'
+url='https://github.com/constantinemagnus/obs-ffmpeg-qsv'
 license=('GPL-2.0-or-later')
 depends=('obs-studio' 'ffmpeg' 'glibc')
-makedepends=('cmake' 'ninja' 'pkgconf')
+makedepends=('cmake' 'ninja' 'pkgconf' 'git')
 optdepends=(
 	'vpl-gpu-rt: Intel oneVPL GPU runtime for modern Intel GPUs (12th Gen / Arc+)'
 	'intel-media-driver: Intel VA-API (iHD) driver required by QSV on Linux'
 )
+source=("$pkgname::git+$url.git")
+sha256sums=('SKIP')
 
 build() {
-	cmake -S "$startdir/.." -B "$srcdir/build" -G Ninja \
+	cmake -S "$srcdir/$pkgname" -B "$srcdir/build" -G Ninja \
 		-DCMAKE_BUILD_TYPE=None \
 		-DCMAKE_INSTALL_PREFIX=/usr \
 		-DCMAKE_INSTALL_LIBDIR=lib \
@@ -29,5 +31,8 @@ check() {
 
 package() {
 	DESTDIR="$pkgdir" cmake --install "$srcdir/build"
-	install -Dm644 "$startdir/../README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+	install -Dm644 "$srcdir/$pkgname/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+	if [[ -f "$srcdir/$pkgname/LICENSE" ]]; then
+		install -Dm644 "$srcdir/$pkgname/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+	fi
 }

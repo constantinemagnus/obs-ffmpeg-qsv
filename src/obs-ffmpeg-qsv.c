@@ -83,9 +83,19 @@ const char *qsv_preset_to_ffmpeg(const char *preset)
 {
 	if (!preset || !*preset)
 		return "medium";
-	if (astrcmpi(preset, "low") == 0)
+	if (astrcmpi(preset, "veryfast") == 0 || astrcmpi(preset, "low") == 0 || astrcmpi(preset, "TU7") == 0)
 		return "veryfast";
-	if (astrcmpi(preset, "high") == 0)
+	if (astrcmpi(preset, "faster") == 0 || astrcmpi(preset, "TU6") == 0)
+		return "faster";
+	if (astrcmpi(preset, "fast") == 0 || astrcmpi(preset, "TU5") == 0)
+		return "fast";
+	if (astrcmpi(preset, "medium") == 0 || astrcmpi(preset, "TU4") == 0)
+		return "medium";
+	if (astrcmpi(preset, "slow") == 0 || astrcmpi(preset, "TU3") == 0)
+		return "slow";
+	if (astrcmpi(preset, "slower") == 0 || astrcmpi(preset, "TU2") == 0)
+		return "slower";
+	if (astrcmpi(preset, "veryslow") == 0 || astrcmpi(preset, "high") == 0 || astrcmpi(preset, "TU1") == 0)
 		return "veryslow";
 	return "medium";
 }
@@ -240,8 +250,9 @@ bool qsv_configure_codec_context(AVCodecContext *ctx, enum qsv_codec_type codec,
 		ctx->gop_size = (int)gop;
 	}
 
-	const char *profile = "main";
+	const char *profile = NULL;
 	if (codec == QSV_CODEC_HEVC) {
+		profile = "main";
 		const char *profile_setting = obs_data_get_string(settings, "profile");
 		if (profile_setting && astrcmpi(profile_setting, "main10") == 0) {
 			profile = "main10";
@@ -252,7 +263,8 @@ bool qsv_configure_codec_context(AVCodecContext *ctx, enum qsv_codec_type codec,
 	}
 
 	if (ctx->priv_data) {
-		av_opt_set(ctx->priv_data, "profile", profile, 0);
+		if (profile)
+			av_opt_set(ctx->priv_data, "profile", profile, 0);
 		av_opt_set(ctx->priv_data, "preset", ffmpeg_preset, 0);
 	}
 
@@ -530,7 +542,8 @@ static bool qsv_update_initial(struct qsv_encoder *enc, obs_data_t *settings)
 	     "\tfps:          %u/%u\n"
 	     "\tffmpeg opts:  %s",
 	     enc->enc_name, enc->avcodec->name, cfg.rate_control, cfg.bitrate, cfg.max_bitrate, cfg.cqp,
-	     cfg.effective_qp, cfg.icq_quality, cfg.preset, cfg.ffmpeg_preset, cfg.profile, enc->context->gop_size,
+	     cfg.effective_qp, cfg.icq_quality, cfg.preset, cfg.ffmpeg_preset, cfg.profile ? cfg.profile : "auto",
+	     enc->context->gop_size,
 	     enc->context->max_b_frames, enc->context->width, enc->context->height, voi->fps_num, voi->fps_den,
 	     ffmpeg_opts ? ffmpeg_opts : "");
 
@@ -890,9 +903,13 @@ static obs_properties_t *qsv_properties_internal(enum qsv_codec_type codec)
 
 	p = obs_properties_add_list(props, "preset", obs_module_text("Preset"), OBS_COMBO_TYPE_LIST,
 				    OBS_COMBO_FORMAT_STRING);
-	obs_property_list_add_string(p, obs_module_text("Preset.Low"), "low");
+	obs_property_list_add_string(p, obs_module_text("Preset.VerySlow"), "veryslow");
+	obs_property_list_add_string(p, obs_module_text("Preset.Slower"), "slower");
+	obs_property_list_add_string(p, obs_module_text("Preset.Slow"), "slow");
 	obs_property_list_add_string(p, obs_module_text("Preset.Medium"), "medium");
-	obs_property_list_add_string(p, obs_module_text("Preset.High"), "high");
+	obs_property_list_add_string(p, obs_module_text("Preset.Fast"), "fast");
+	obs_property_list_add_string(p, obs_module_text("Preset.Faster"), "faster");
+	obs_property_list_add_string(p, obs_module_text("Preset.VeryFast"), "veryfast");
 
 	if (codec == QSV_CODEC_HEVC) {
 		p = obs_properties_add_list(props, "profile", obs_module_text("Profile"), OBS_COMBO_TYPE_LIST,

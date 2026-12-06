@@ -13,10 +13,14 @@ Built following official OBS Studio `plugins/obs-ffmpeg` conventions and verifie
   - **VBR**: Bitrate (`bitrate`, Kbps) and Max Bitrate (`max_bitrate`, Kbps) — sets `MFX_RATECONTROL_VBR`
   - **CQP**: Quality (`cqp`) — sets `AV_CODEC_FLAG_QSCALE` and `global_quality` (`1–63` scaled ×4 to AV1 `4–252`, `1–51` for HEVC)
   - **ICQ**: Quality (`icq_quality`, `1–51`) — sets direct `global_quality` without `QSCALE` (`MFX_RATECONTROL_ICQ`)
-- **Preset** (`preset`):
-  - `Low (Fastest)` -> FFmpeg `veryfast` (TU7)
-  - `Medium (Balanced)` -> FFmpeg `medium` (TU4, default)
-  - `High (Best Quality)` -> FFmpeg `veryslow` (TU1)
+- **Preset** (`preset`): all 7 QSV target-usage presets:
+  - `TU1: Very Slow (Best Quality)` (`veryslow`)
+  - `TU2: Slower` (`slower`)
+  - `TU3: Slow` (`slow`)
+  - `TU4: Medium (Balanced)` (`medium`, default)
+  - `TU5: Fast` (`fast`)
+  - `TU6: Faster` (`faster`)
+  - `TU7: Very Fast (Fastest)` (`veryfast`)
 - **Profile** (`profile`, HEVC only):
   - `Main (8-bit)` (`main`, default — uses `NV12`, auto-upgrades to `main10` if OBS is configured for 10-bit `P010` / HDR)
   - `Main 10 (10-bit)` (`main10` — requests `P010` 10-bit frames from OBS automatically)
