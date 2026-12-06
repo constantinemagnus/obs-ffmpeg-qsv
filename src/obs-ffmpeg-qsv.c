@@ -30,9 +30,12 @@
 #include <util/dstr.h>
 #include <util/platform.h>
 
+#include <libavutil/buffer.h>
 #include <libavutil/error.h>
 #include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
+#include <libavutil/mastering_display_metadata.h>
+#include <libavutil/mem.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 
@@ -102,6 +105,22 @@ const char *qsv_preset_to_ffmpeg(const char *preset)
 	return "medium";
 }
 
+static bool qsv_is_high_bit_depth_format(enum video_format format)
+{
+	switch (format) {
+	case VIDEO_FORMAT_P010:
+	case VIDEO_FORMAT_I010:
+	case VIDEO_FORMAT_I210:
+	case VIDEO_FORMAT_I412:
+	case VIDEO_FORMAT_YA2L:
+	case VIDEO_FORMAT_V210:
+	case VIDEO_FORMAT_R10L:
+		return true;
+	default:
+		return false;
+	}
+}
+
 bool qsv_valid_video_format(enum video_format format)
 {
 	return format == VIDEO_FORMAT_NV12 || format == VIDEO_FORMAT_P010;
@@ -113,7 +132,7 @@ enum video_format qsv_select_video_format(enum video_format preferred, enum vide
 		return VIDEO_FORMAT_P010;
 	if (qsv_valid_video_format(preferred))
 		return preferred;
-	if (current == VIDEO_FORMAT_P010 || current == VIDEO_FORMAT_I010)
+	if (qsv_is_high_bit_depth_format(current))
 		return VIDEO_FORMAT_P010;
 	return VIDEO_FORMAT_NV12;
 }
@@ -126,7 +145,7 @@ bool qsv_validate_input_format(enum video_format format, enum video_colorspace c
 		return false;
 	}
 
-	if (format != VIDEO_FORMAT_P010 && format != VIDEO_FORMAT_I010) {
+	if (!qsv_is_high_bit_depth_format(format)) {
 		if (colorspace == VIDEO_CS_2100_PQ || colorspace == VIDEO_CS_2100_HLG) {
 			if (error_key)
 				*error_key = "QSV.8bitUnsupportedHdr";
@@ -135,6 +154,70 @@ bool qsv_validate_input_format(enum video_format format, enum video_colorspace c
 	}
 
 	return true;
+}
+
+bool qsv_attach_hdr_pq_metadata(AVFrame *frame, float hdr_nominal_peak_level)
+{
+	if (!frame)
+		return false;
+
+	if (!(hdr_nominal_peak_level > 0.0f))
+		hdr_nominal_peak_level = 1000.0f;
+	else if (hdr_nominal_peak_level > 10000.0f)
+		hdr_nominal_peak_level = 10000.0f;
+
+	const int peak_nits = (int)(hdr_nominal_peak_level + 0.5f);
+
+	AVMasteringDisplayMetadata *mdcv = av_mastering_display_metadata_create_side_data(frame);
+	if (!mdcv)
+		return false;
+
+	/* Rec. 2020 primaries + D65 white point (SMPTE ST 2086 1/50000 units), matching OBS Studio. */
+	mdcv->display_primaries[0][0] = (AVRational){35400, 50000}; /* Red x = 0.708 */
+	mdcv->display_primaries[0][1] = (AVRational){14600, 50000}; /* Red y = 0.292 */
+	mdcv->display_primaries[1][0] = (AVRational){8500, 50000};  /* Green x = 0.170 */
+	mdcv->display_primaries[1][1] = (AVRational){39850, 50000}; /* Green y = 0.797 */
+	mdcv->display_primaries[2][0] = (AVRational){6550, 50000};  /* Blue x = 0.131 */
+	mdcv->display_primaries[2][1] = (AVRational){2300, 50000};  /* Blue y = 0.046 */
+	mdcv->white_point[0] = (AVRational){15635, 50000};          /* D65 x = 0.3127 */
+	mdcv->white_point[1] = (AVRational){16450, 50000};          /* D65 y = 0.3290 */
+	mdcv->min_luminance = (AVRational){0, 1};
+	mdcv->max_luminance = (AVRational){peak_nits, 1};
+	mdcv->has_primaries = 1;
+	mdcv->has_luminance = 1;
+
+	AVContentLightMetadata *cll = av_content_light_metadata_create_side_data(frame);
+	if (!cll)
+		return false;
+
+	cll->MaxCLL = (unsigned)peak_nits;
+	cll->MaxFALL = (unsigned)peak_nits;
+	return true;
+}
+
+int qsv_prepare_frame_buffer(AVFrame *frame, int align)
+{
+	if (!frame)
+		return AVERROR(EINVAL);
+
+	if (frame->buf[0] && av_frame_is_writable(frame))
+		return 0;
+
+	/* Drop buffers still referenced by QSV and allocate fresh storage directly,
+	 * avoiding av_frame_make_writable()'s full-frame memcpy of stale pixels
+	 * while preserving format, color metadata, and HDR side data. */
+	for (int i = 0; i < AV_NUM_DATA_POINTERS; i++) {
+		av_buffer_unref(&frame->buf[i]);
+		frame->data[i] = NULL;
+		frame->linesize[i] = 0;
+	}
+	for (int i = 0; i < frame->nb_extended_buf; i++)
+		av_buffer_unref(&frame->extended_buf[i]);
+	av_freep(&frame->extended_buf);
+	frame->nb_extended_buf = 0;
+	frame->extended_data = frame->data;
+
+	return av_frame_get_buffer(frame, align);
 }
 
 static void apply_color_metadata(AVCodecContext *ctx, const struct video_scale_info *info, enum AVPixelFormat pix_fmt)
@@ -533,6 +616,11 @@ static bool qsv_init_codec(struct qsv_encoder *enc)
 	enc->vframe->colorspace = enc->context->colorspace;
 	enc->vframe->chroma_location = enc->context->chroma_sample_location;
 
+	if (enc->vframe->color_trc == AVCOL_TRC_SMPTE2084) {
+		if (!qsv_attach_hdr_pq_metadata(enc->vframe, obs_get_video_hdr_nominal_peak_level()))
+			warn("Failed to attach HDR10 PQ mastering display metadata");
+	}
+
 	ret = av_frame_get_buffer(enc->vframe, (int)base_get_alignment());
 	if (ret < 0) {
 		warn("Failed to allocate frame buffer: %s", av_err2str(ret));
@@ -753,9 +841,9 @@ static bool qsv_encode(void *data, struct encoder_frame *frame, struct encoder_p
 		enc->has_first_pts = true;
 	}
 
-	ret = av_frame_make_writable(enc->vframe);
+	ret = qsv_prepare_frame_buffer(enc->vframe, (int)base_get_alignment());
 	if (ret < 0) {
-		warn("Failed to make video frame writable: %s", av_err2str(ret));
+		warn("Failed to allocate writable video frame buffer: %s", av_err2str(ret));
 		return false;
 	}
 

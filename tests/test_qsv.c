@@ -9,6 +9,7 @@
 #include <util/text-lookup.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/dict.h>
+#include <libavutil/mastering_display_metadata.h>
 #include <libavutil/opt.h>
 
 #include "obs-ffmpeg-opts.h"
@@ -96,6 +97,11 @@ static void test_presets_and_formats(void)
 	CHECK(qsv_select_video_format(VIDEO_FORMAT_NONE, VIDEO_FORMAT_NV12, false) == VIDEO_FORMAT_NV12);
 	CHECK(qsv_select_video_format(VIDEO_FORMAT_NONE, VIDEO_FORMAT_I010, false) == VIDEO_FORMAT_P010);
 	CHECK(qsv_select_video_format(VIDEO_FORMAT_NONE, VIDEO_FORMAT_P010, false) == VIDEO_FORMAT_P010);
+	CHECK(qsv_select_video_format(VIDEO_FORMAT_NONE, VIDEO_FORMAT_I210, false) == VIDEO_FORMAT_P010);
+	CHECK(qsv_select_video_format(VIDEO_FORMAT_NONE, VIDEO_FORMAT_I412, false) == VIDEO_FORMAT_P010);
+	CHECK(qsv_select_video_format(VIDEO_FORMAT_NONE, VIDEO_FORMAT_YA2L, false) == VIDEO_FORMAT_P010);
+	CHECK(qsv_select_video_format(VIDEO_FORMAT_NONE, VIDEO_FORMAT_V210, false) == VIDEO_FORMAT_P010);
+	CHECK(qsv_select_video_format(VIDEO_FORMAT_NONE, VIDEO_FORMAT_R10L, false) == VIDEO_FORMAT_P010);
 	CHECK(qsv_select_video_format(VIDEO_FORMAT_P010, VIDEO_FORMAT_NV12, false) == VIDEO_FORMAT_P010);
 	CHECK(qsv_select_video_format(VIDEO_FORMAT_NV12, VIDEO_FORMAT_NV12, true) == VIDEO_FORMAT_P010);
 
@@ -103,10 +109,71 @@ static void test_presets_and_formats(void)
 	CHECK(qsv_validate_input_format(VIDEO_FORMAT_NV12, VIDEO_CS_709, &err));
 	CHECK(qsv_validate_input_format(VIDEO_FORMAT_P010, VIDEO_CS_2100_PQ, &err));
 	CHECK(qsv_validate_input_format(VIDEO_FORMAT_I010, VIDEO_CS_2100_HLG, &err));
+	CHECK(qsv_validate_input_format(VIDEO_FORMAT_I210, VIDEO_CS_2100_PQ, &err));
+	CHECK(qsv_validate_input_format(VIDEO_FORMAT_I412, VIDEO_CS_2100_PQ, &err));
+	CHECK(qsv_validate_input_format(VIDEO_FORMAT_YA2L, VIDEO_CS_2100_HLG, &err));
 	CHECK(!qsv_validate_input_format(VIDEO_FORMAT_NV12, VIDEO_CS_2100_PQ, &err));
 	CHECK_STR(err, "QSV.8bitUnsupportedHdr");
 	CHECK(!qsv_validate_input_format(VIDEO_FORMAT_P216, VIDEO_CS_709, &err));
 	CHECK_STR(err, "QSV.16bitUnsupported");
+}
+
+static void test_hdr_metadata_and_frame_buffer(void)
+{
+	AVFrame *frame = av_frame_alloc();
+	CHECK(frame != NULL);
+	frame->format = AV_PIX_FMT_P010LE;
+	frame->width = 64;
+	frame->height = 64;
+	frame->color_primaries = AVCOL_PRI_BT2020;
+	frame->color_trc = AVCOL_TRC_SMPTE2084;
+	frame->colorspace = AVCOL_SPC_BT2020_NCL;
+
+	CHECK(qsv_attach_hdr_pq_metadata(frame, 1200.0f));
+
+	const AVFrameSideData *mdcv_sd = av_frame_get_side_data(frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
+	const AVFrameSideData *cll_sd = av_frame_get_side_data(frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
+	CHECK(mdcv_sd != NULL && cll_sd != NULL);
+	if (mdcv_sd && cll_sd) {
+		const AVMasteringDisplayMetadata *mdcv = (const AVMasteringDisplayMetadata *)mdcv_sd->data;
+		const AVContentLightMetadata *cll = (const AVContentLightMetadata *)cll_sd->data;
+		CHECK(mdcv->has_primaries == 1);
+		CHECK(mdcv->has_luminance == 1);
+		CHECK(mdcv->display_primaries[0][0].num == 35400 && mdcv->display_primaries[0][0].den == 50000);
+		CHECK(mdcv->white_point[0].num == 15635 && mdcv->white_point[0].den == 50000);
+		CHECK(mdcv->min_luminance.num == 0);
+		CHECK(mdcv->max_luminance.num == 1200 && mdcv->max_luminance.den == 1);
+		CHECK(cll->MaxCLL == 1200 && cll->MaxFALL == 1200);
+	}
+
+	/* Allocate initial buffer via qsv_prepare_frame_buffer */
+	CHECK(qsv_prepare_frame_buffer(frame, 32) == 0);
+	CHECK(frame->buf[0] != NULL && frame->data[0] != NULL);
+	uint8_t *orig_ptr = frame->data[0];
+	frame->data[0][0] = 0x5A;
+
+	/* Writable frame must reuse existing buffer without realloc */
+	CHECK(qsv_prepare_frame_buffer(frame, 32) == 0);
+	CHECK(frame->data[0] == orig_ptr);
+
+	/* When another reference holds the frame (as QSV async surfaces do),
+	 * qsv_prepare_frame_buffer allocates fresh storage without modifying the held frame
+	 * and preserves format/color/HDR side data. */
+	AVFrame *held = av_frame_alloc();
+	CHECK(held != NULL && av_frame_ref(held, frame) == 0);
+	CHECK(!av_frame_is_writable(frame));
+
+	CHECK(qsv_prepare_frame_buffer(frame, 32) == 0);
+	CHECK(av_frame_is_writable(frame));
+	CHECK(frame->data[0] != orig_ptr);
+	frame->data[0][0] = 0xA5;
+	CHECK(held->data[0][0] == 0x5A);
+	CHECK(frame->color_trc == AVCOL_TRC_SMPTE2084);
+	CHECK(av_frame_get_side_data(frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA) != NULL);
+	CHECK(av_frame_get_side_data(frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL) != NULL);
+
+	av_frame_free(&held);
+	av_frame_free(&frame);
 }
 
 static AVCodecContext *alloc_ctx(const char *name)
@@ -704,6 +771,7 @@ int main(void)
 {
 	test_options_parser();
 	test_presets_and_formats();
+	test_hdr_metadata_and_frame_buffer();
 	test_codec_configuration(QSV_CODEC_AV1, "av1_qsv");
 	test_codec_configuration(QSV_CODEC_HEVC, "hevc_qsv");
 	test_plugin_exports_and_locale();
