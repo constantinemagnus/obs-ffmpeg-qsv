@@ -498,7 +498,10 @@ static void test_plugin_exports_and_locale(void)
 		CHECK(text_lookup_getstr(lookup, "Bitrate", &out));
 		CHECK(text_lookup_getstr(lookup, "MaxBitrate", &out));
 		CHECK(text_lookup_getstr(lookup, "CQPQuality", &out));
+		CHECK(text_lookup_getstr(lookup, "CQPQuality.ToolTip.AV1", &out));
+		CHECK(text_lookup_getstr(lookup, "CQPQuality.ToolTip.HEVC", &out));
 		CHECK(text_lookup_getstr(lookup, "ICQQuality", &out));
+		CHECK(text_lookup_getstr(lookup, "ICQQuality.ToolTip", &out));
 		CHECK(text_lookup_getstr(lookup, "Preset", &out));
 		CHECK(text_lookup_getstr(lookup, "Preset.VerySlow", &out));
 		CHECK(text_lookup_getstr(lookup, "Preset.Slower", &out));
@@ -513,6 +516,10 @@ static void test_plugin_exports_and_locale(void)
 		CHECK(text_lookup_getstr(lookup, "KeyframeIntervalSec", &out));
 		CHECK(text_lookup_getstr(lookup, "BFrames", &out));
 		CHECK(text_lookup_getstr(lookup, "FFmpegOpts", &out));
+		CHECK(text_lookup_getstr(lookup, "FFmpegOpts.ToolTip.AV1", &out));
+		CHECK(text_lookup_getstr(lookup, "FFmpegOpts.ToolTip.HEVC", &out));
+		CHECK(text_lookup_getstr(lookup, "Encoder.Error", &out));
+		CHECK(text_lookup_getstr(lookup, "Encoder.Timeout", &out));
 		CHECK(text_lookup_getstr(lookup, "QSV.8bitUnsupportedHdr", &out));
 		CHECK(text_lookup_getstr(lookup, "QSV.16bitUnsupported", &out));
 		text_lookup_destroy(lookup);

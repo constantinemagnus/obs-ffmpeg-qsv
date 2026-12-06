@@ -6,4 +6,5 @@ build/
 compile_commands.json
 arch/src/
 arch/pkg/
+arch/obs-ffmpeg-qsv/
 arch/*.pkg.tar.*
