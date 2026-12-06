@@ -1,0 +1,659 @@
+#include <assert.h>
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <obs.h>
+#include <obs-module.h>
+#include <obs-nix-platform.h>
+#include <util/text-lookup.h>
+#include <libavcodec/avcodec.h>
+#include <libavutil/dict.h>
+#include <libavutil/opt.h>
+
+#include "obs-ffmpeg-opts.h"
+#include "obs-ffmpeg-qsv.h"
+
+/* Stub for direct unit-test linkage (the real .so uses OBS_MODULE_USE_DEFAULT_LOCALE). */
+const char *obs_module_text(const char *val)
+{
+	return val;
+}
+
+static int g_failures = 0;
+
+#define CHECK(cond)                                                                      \
+	do {                                                                             \
+		if (!(cond)) {                                                           \
+			fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+			g_failures++;                                                    \
+		}                                                                        \
+	} while (0)
+
+#define CHECK_STR(a, b)                                                                                       \
+	do {                                                                                                  \
+		const char *_a = (a);                                                                         \
+		const char *_b = (b);                                                                         \
+		if (!_a || !_b || strcmp(_a, _b) != 0) {                                                      \
+			fprintf(stderr, "FAIL %s:%d: '%s' != '%s'\n", __FILE__, __LINE__, _a ? _a : "(null)", \
+				_b ? _b : "(null)");                                                          \
+			g_failures++;                                                                         \
+		}                                                                                             \
+	} while (0)
+
+static void test_options_parser(void)
+{
+	struct qsv_ffmpeg_options opts = qsv_parse_ffmpeg_options(NULL);
+	CHECK(opts.count == 0);
+	qsv_free_ffmpeg_options(&opts);
+
+	opts = qsv_parse_ffmpeg_options("   \t  ");
+	CHECK(opts.count == 0);
+	qsv_free_ffmpeg_options(&opts);
+
+	opts = qsv_parse_ffmpeg_options(
+		"extbrc=1 low_power=true qsv_params=key1=val1:key2=val2 quoted=\"hello world\" malformed =empty tile_cols=2");
+	CHECK(opts.count == 5);
+	if (opts.count == 5) {
+		CHECK_STR(opts.options[0].name, "extbrc");
+		CHECK_STR(opts.options[0].value, "1");
+		CHECK_STR(opts.options[1].name, "low_power");
+		CHECK_STR(opts.options[1].value, "true");
+		CHECK_STR(opts.options[2].name, "qsv_params");
+		CHECK_STR(opts.options[2].value, "key1=val1:key2=val2");
+		CHECK_STR(opts.options[3].name, "quoted");
+		CHECK_STR(opts.options[3].value, "hello world");
+		CHECK_STR(opts.options[4].name, "tile_cols");
+		CHECK_STR(opts.options[4].value, "2");
+	}
+	qsv_free_ffmpeg_options(&opts);
+	CHECK(opts.count == 0 && opts.options == NULL);
+}
+
+static void test_presets_and_formats(void)
+{
+	CHECK_STR(qsv_preset_to_ffmpeg("low"), "veryfast");
+	CHECK_STR(qsv_preset_to_ffmpeg("LOW"), "veryfast");
+	CHECK_STR(qsv_preset_to_ffmpeg("medium"), "medium");
+	CHECK_STR(qsv_preset_to_ffmpeg("high"), "veryslow");
+	CHECK_STR(qsv_preset_to_ffmpeg("HIGH"), "veryslow");
+	CHECK_STR(qsv_preset_to_ffmpeg(""), "medium");
+	CHECK_STR(qsv_preset_to_ffmpeg(NULL), "medium");
+	CHECK_STR(qsv_preset_to_ffmpeg("unknown"), "medium");
+
+	CHECK(qsv_valid_video_format(VIDEO_FORMAT_NV12));
+	CHECK(qsv_valid_video_format(VIDEO_FORMAT_P010));
+	CHECK(!qsv_valid_video_format(VIDEO_FORMAT_I420));
+	CHECK(!qsv_valid_video_format(VIDEO_FORMAT_RGBA));
+
+	CHECK(qsv_select_video_format(VIDEO_FORMAT_NONE, VIDEO_FORMAT_I420, false) == VIDEO_FORMAT_NV12);
+	CHECK(qsv_select_video_format(VIDEO_FORMAT_NONE, VIDEO_FORMAT_NV12, false) == VIDEO_FORMAT_NV12);
+	CHECK(qsv_select_video_format(VIDEO_FORMAT_NONE, VIDEO_FORMAT_I010, false) == VIDEO_FORMAT_P010);
+	CHECK(qsv_select_video_format(VIDEO_FORMAT_NONE, VIDEO_FORMAT_P010, false) == VIDEO_FORMAT_P010);
+	CHECK(qsv_select_video_format(VIDEO_FORMAT_P010, VIDEO_FORMAT_NV12, false) == VIDEO_FORMAT_P010);
+	CHECK(qsv_select_video_format(VIDEO_FORMAT_NV12, VIDEO_FORMAT_NV12, true) == VIDEO_FORMAT_P010);
+
+	const char *err = NULL;
+	CHECK(qsv_validate_input_format(VIDEO_FORMAT_NV12, VIDEO_CS_709, &err));
+	CHECK(qsv_validate_input_format(VIDEO_FORMAT_P010, VIDEO_CS_2100_PQ, &err));
+	CHECK(qsv_validate_input_format(VIDEO_FORMAT_I010, VIDEO_CS_2100_HLG, &err));
+	CHECK(!qsv_validate_input_format(VIDEO_FORMAT_NV12, VIDEO_CS_2100_PQ, &err));
+	CHECK_STR(err, "QSV.8bitUnsupportedHdr");
+	CHECK(!qsv_validate_input_format(VIDEO_FORMAT_P216, VIDEO_CS_709, &err));
+	CHECK_STR(err, "QSV.16bitUnsupported");
+}
+
+static AVCodecContext *alloc_ctx(const char *name)
+{
+	const AVCodec *codec = avcodec_find_encoder_by_name(name);
+	CHECK(codec != NULL);
+	if (!codec)
+		return NULL;
+	AVCodecContext *ctx = avcodec_alloc_context3(codec);
+	CHECK(ctx != NULL);
+	return ctx;
+}
+
+static void test_codec_configuration(enum qsv_codec_type codec_type, const char *ffmpeg_name)
+{
+	struct video_output_info voi = {0};
+	voi.format = VIDEO_FORMAT_NV12;
+	voi.colorspace = VIDEO_CS_709;
+	voi.range = VIDEO_RANGE_PARTIAL;
+	voi.fps_num = 60000;
+	voi.fps_den = 1001;
+
+	struct video_scale_info info = {
+		.format = VIDEO_FORMAT_NV12,
+		.colorspace = VIDEO_CS_709,
+		.range = VIDEO_RANGE_PARTIAL,
+	};
+
+	/* 1. CBR + low preset + keyint 2s + 2 B-frames */
+	{
+		AVCodecContext *ctx = alloc_ctx(ffmpeg_name);
+		obs_data_t *s = obs_data_create();
+		obs_data_set_string(s, "rate_control", "CBR");
+		obs_data_set_int(s, "bitrate", 8000);
+		obs_data_set_string(s, "preset", "low");
+		obs_data_set_int(s, "keyint_sec", 2);
+		obs_data_set_int(s, "bf", 2);
+
+		struct qsv_applied_config cfg = {0};
+		CHECK(qsv_configure_codec_context(ctx, codec_type, s, &voi, &info, 1920, 1080, &cfg));
+		CHECK(ctx->width == 1920);
+		CHECK(ctx->height == 1080);
+		CHECK(ctx->pix_fmt == AV_PIX_FMT_NV12);
+		CHECK(ctx->bit_rate == 8000000);
+		CHECK(ctx->rc_max_rate == 8000000);
+		CHECK(ctx->rc_buffer_size == 8000000);
+		CHECK(ctx->global_quality == 0);
+		CHECK((ctx->flags & AV_CODEC_FLAG_QSCALE) == 0);
+		CHECK(ctx->max_b_frames == 2);
+		CHECK(ctx->gop_size == (2 * 60000 / 1001));
+		CHECK(ctx->color_primaries == AVCOL_PRI_BT709);
+		CHECK(ctx->color_trc == AVCOL_TRC_BT709);
+		CHECK(ctx->colorspace == AVCOL_SPC_BT709);
+		CHECK(ctx->color_range == AVCOL_RANGE_MPEG);
+
+		if (codec_type == QSV_CODEC_AV1)
+			CHECK((ctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER) != 0);
+		else
+			CHECK((ctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER) == 0);
+
+		int64_t val = -1;
+		CHECK(av_opt_get_int(ctx->priv_data, "preset", 0, &val) == 0);
+		CHECK(val == 7); /* veryfast */
+		CHECK(av_opt_get_int(ctx->priv_data, "profile", 0, &val) == 0);
+		CHECK(val == 1); /* main */
+
+		obs_data_release(s);
+		avcodec_free_context(&ctx);
+	}
+
+	/* 2. VBR + high preset + valid max_bitrate and <= bitrate fallback */
+	{
+		AVCodecContext *ctx = alloc_ctx(ffmpeg_name);
+		obs_data_t *s = obs_data_create();
+		obs_data_set_string(s, "rate_control", "VBR");
+		obs_data_set_int(s, "bitrate", 6000);
+		obs_data_set_int(s, "max_bitrate", 12000);
+		obs_data_set_string(s, "preset", "high");
+		obs_data_set_int(s, "bf", 4);
+
+		CHECK(qsv_configure_codec_context(ctx, codec_type, s, &voi, &info, 2560, 1440, NULL));
+		CHECK(ctx->bit_rate == 6000000);
+		CHECK(ctx->rc_max_rate == 12000000);
+		CHECK(ctx->rc_buffer_size == 12000000);
+		CHECK(ctx->global_quality == 0);
+		CHECK((ctx->flags & AV_CODEC_FLAG_QSCALE) == 0);
+		CHECK(ctx->max_b_frames == 4);
+
+		int64_t val = -1;
+		CHECK(av_opt_get_int(ctx->priv_data, "preset", 0, &val) == 0);
+		CHECK(val == 1); /* veryslow */
+
+		/* Guard when max_bitrate <= bitrate in VBR: must NOT silently become CBR */
+		obs_data_set_int(s, "max_bitrate", 6000);
+		CHECK(qsv_configure_codec_context(ctx, codec_type, s, &voi, &info, 2560, 1440, NULL));
+		CHECK(ctx->bit_rate == 6000000);
+		CHECK(ctx->rc_max_rate == 0);
+		CHECK(ctx->rc_buffer_size == 6000000);
+
+		/* Dynamic bitrate update */
+		obs_data_set_int(s, "bitrate", 7500);
+		obs_data_set_int(s, "max_bitrate", 15000);
+		CHECK(qsv_apply_dynamic_bitrate(ctx, s));
+		CHECK(ctx->bit_rate == 7500000);
+		CHECK(ctx->rc_max_rate == 15000000);
+		CHECK(ctx->rc_buffer_size == 15000000);
+
+		obs_data_release(s);
+		avcodec_free_context(&ctx);
+	}
+
+	/* 3. CQP mode (AV1 scaled x4 * FF_QP2LAMBDA, HEVC direct * FF_QP2LAMBDA, QSCALE set) */
+	{
+		AVCodecContext *ctx = alloc_ctx(ffmpeg_name);
+		obs_data_t *s = obs_data_create();
+		obs_data_set_string(s, "rate_control", "CQP");
+		obs_data_set_int(s, "cqp", 28);
+		obs_data_set_string(s, "preset", "medium");
+
+		CHECK(qsv_configure_codec_context(ctx, codec_type, s, &voi, &info, 1920, 1080, NULL));
+		CHECK((ctx->flags & AV_CODEC_FLAG_QSCALE) != 0);
+		CHECK(ctx->bit_rate == 0);
+		CHECK(ctx->rc_max_rate == 0);
+		CHECK(ctx->rc_buffer_size == 0);
+		int expected_qp = (codec_type == QSV_CODEC_AV1) ? (28 * 4) : 28;
+		CHECK(ctx->global_quality == expected_qp * FF_QP2LAMBDA);
+
+		int64_t val = -1;
+		CHECK(av_opt_get_int(ctx->priv_data, "preset", 0, &val) == 0);
+		CHECK(val == 4); /* medium */
+
+		obs_data_release(s);
+		avcodec_free_context(&ctx);
+	}
+
+	/* 4. ICQ mode (direct global_quality 1..51, NO QSCALE, bit_rate/rc_max_rate == 0) */
+	{
+		AVCodecContext *ctx = alloc_ctx(ffmpeg_name);
+		obs_data_t *s = obs_data_create();
+		obs_data_set_string(s, "rate_control", "ICQ");
+		obs_data_set_int(s, "icq_quality", 24);
+		obs_data_set_string(s, "preset", "medium");
+
+		CHECK(qsv_configure_codec_context(ctx, codec_type, s, &voi, &info, 1920, 1080, NULL));
+		CHECK((ctx->flags & AV_CODEC_FLAG_QSCALE) == 0);
+		CHECK(ctx->bit_rate == 0);
+		CHECK(ctx->rc_max_rate == 0);
+		CHECK(ctx->rc_buffer_size == 0);
+		CHECK(ctx->global_quality == 24);
+
+		obs_data_release(s);
+		avcodec_free_context(&ctx);
+	}
+
+	/* 5. 10-bit P010 HDR Rec. 2100 PQ profile & color metadata */
+	{
+		AVCodecContext *ctx = alloc_ctx(ffmpeg_name);
+		obs_data_t *s = obs_data_create();
+		obs_data_set_string(s, "rate_control", "CBR");
+		obs_data_set_int(s, "bitrate", 10000);
+
+		struct video_scale_info hdr_info = {
+			.format = VIDEO_FORMAT_P010,
+			.colorspace = VIDEO_CS_2100_PQ,
+			.range = VIDEO_RANGE_PARTIAL,
+		};
+		CHECK(qsv_configure_codec_context(ctx, codec_type, s, &voi, &hdr_info, 3840, 2160, NULL));
+		CHECK(ctx->pix_fmt == AV_PIX_FMT_P010LE);
+		CHECK(ctx->color_primaries == AVCOL_PRI_BT2020);
+		CHECK(ctx->color_trc == AVCOL_TRC_SMPTE2084);
+		CHECK(ctx->colorspace == AVCOL_SPC_BT2020_NCL);
+		CHECK(ctx->chroma_sample_location == AVCHROMA_LOC_TOPLEFT);
+
+		int64_t prof = -1;
+		CHECK(av_opt_get_int(ctx->priv_data, "profile", 0, &prof) == 0);
+		if (codec_type == QSV_CODEC_HEVC)
+			CHECK(prof == 2); /* main10 */
+		else
+			CHECK(prof == 1); /* main */
+
+		if (codec_type == QSV_CODEC_HEVC) {
+			/* Explicit main10 profile selection */
+			obs_data_set_string(s, "profile", "main10");
+			CHECK(qsv_configure_codec_context(ctx, codec_type, s, &voi, &hdr_info, 3840, 2160, NULL));
+			CHECK(av_opt_get_int(ctx->priv_data, "profile", 0, &prof) == 0 && prof == 2);
+
+			/* Explicit main profile on 8-bit NV12 */
+			obs_data_set_string(s, "profile", "main");
+			CHECK(qsv_configure_codec_context(ctx, codec_type, s, &voi, &info, 1920, 1080, NULL));
+			CHECK(av_opt_get_int(ctx->priv_data, "profile", 0, &prof) == 0 && prof == 1);
+		}
+
+		obs_data_release(s);
+		avcodec_free_context(&ctx);
+	}
+
+	/* 6. Custom FFmpeg options override both priv_data and AVCodecContext options */
+	{
+		AVCodecContext *ctx = alloc_ctx(ffmpeg_name);
+		obs_data_t *s = obs_data_create();
+		obs_data_set_string(s, "rate_control", "CBR");
+		obs_data_set_int(s, "bitrate", 6000);
+		if (codec_type == QSV_CODEC_AV1) {
+			obs_data_set_string(
+				s, "ffmpeg_opts",
+				"async_depth=2 extbrc=1 look_ahead_depth=30 low_power=1 forced_idr=1 "
+				"b_strategy=1 adaptive_i=1 adaptive_b=1 low_delay_brc=1 max_frame_size=50000 "
+				"tile_cols=2 tile_rows=2 preset=fast qsv_params=foo=bar:baz=1 refs=3");
+		} else {
+			obs_data_set_string(
+				s, "ffmpeg_opts",
+				"async_depth=2 extbrc=1 look_ahead_depth=25 rdo=1 mbbrc=1 scenario=livestreaming "
+				"profile=rext tier=main gpb=0 aud=1 pic_timing_sei=0 tile_cols=2 tile_rows=2 "
+				"idr_interval=begin_only preset=faster qsv_params=alpha=1:beta=2 refs=3");
+		}
+
+		CHECK(qsv_configure_codec_context(ctx, codec_type, s, &voi, &info, 1920, 1080, NULL));
+
+		int64_t val = -999;
+		CHECK(av_opt_get_int(ctx->priv_data, "async_depth", 0, &val) == 0 && val == 2);
+		CHECK(av_opt_get_int(ctx->priv_data, "extbrc", 0, &val) == 0 && val == 1);
+		CHECK(av_opt_get_int(ctx->priv_data, "tile_cols", 0, &val) == 0 && val == 2);
+		CHECK(av_opt_get_int(ctx->priv_data, "tile_rows", 0, &val) == 0 && val == 2);
+		CHECK(ctx->refs == 3);
+
+		AVDictionary *dict = NULL;
+		CHECK(av_opt_get_dict_val(ctx->priv_data, "qsv_params", 0, &dict) == 0);
+		CHECK(dict != NULL);
+		if (codec_type == QSV_CODEC_AV1) {
+			CHECK(av_opt_get_int(ctx->priv_data, "look_ahead_depth", 0, &val) == 0 && val == 30);
+			CHECK(av_opt_get_int(ctx->priv_data, "low_power", 0, &val) == 0 && val == 1);
+			CHECK(av_opt_get_int(ctx->priv_data, "forced_idr", 0, &val) == 0 && val == 1);
+			CHECK(av_opt_get_int(ctx->priv_data, "b_strategy", 0, &val) == 0 && val == 1);
+			CHECK(av_opt_get_int(ctx->priv_data, "adaptive_i", 0, &val) == 0 && val == 1);
+			CHECK(av_opt_get_int(ctx->priv_data, "adaptive_b", 0, &val) == 0 && val == 1);
+			CHECK(av_opt_get_int(ctx->priv_data, "low_delay_brc", 0, &val) == 0 && val == 1);
+			CHECK(av_opt_get_int(ctx->priv_data, "max_frame_size", 0, &val) == 0 && val == 50000);
+			CHECK(av_opt_get_int(ctx->priv_data, "preset", 0, &val) == 0 && val == 5); /* fast */
+			AVDictionaryEntry *e = av_dict_get(dict, "foo", NULL, 0);
+			CHECK(e && strcmp(e->value, "bar") == 0);
+		} else {
+			CHECK(av_opt_get_int(ctx->priv_data, "look_ahead_depth", 0, &val) == 0 && val == 25);
+			CHECK(av_opt_get_int(ctx->priv_data, "rdo", 0, &val) == 0 && val == 1);
+			CHECK(av_opt_get_int(ctx->priv_data, "mbbrc", 0, &val) == 0 && val == 1);
+			CHECK(av_opt_get_int(ctx->priv_data, "scenario", 0, &val) == 0 && val == 4); /* livestreaming */
+			CHECK(av_opt_get_int(ctx->priv_data, "profile", 0, &val) == 0 && val == 4);  /* rext */
+			CHECK(av_opt_get_int(ctx->priv_data, "tier", 0, &val) == 0 && val == 0);     /* main */
+			CHECK(av_opt_get_int(ctx->priv_data, "gpb", 0, &val) == 0 && val == 0);
+			CHECK(av_opt_get_int(ctx->priv_data, "aud", 0, &val) == 0 && val == 1);
+			CHECK(av_opt_get_int(ctx->priv_data, "pic_timing_sei", 0, &val) == 0 && val == 0);
+			CHECK(av_opt_get_int(ctx->priv_data, "idr_interval", 0, &val) == 0 && val == -1);
+			CHECK(av_opt_get_int(ctx->priv_data, "preset", 0, &val) == 0 && val == 6); /* faster */
+			AVDictionaryEntry *e = av_dict_get(dict, "alpha", NULL, 0);
+			CHECK(e && strcmp(e->value, "1") == 0);
+		}
+		av_dict_free(&dict);
+
+		obs_data_release(s);
+		avcodec_free_context(&ctx);
+	}
+}
+
+static void verify_encoder_ui(const char *id, const char *expected_name, const char *expected_codec, int max_cqp)
+{
+	CHECK_STR(obs_encoder_get_display_name(id), expected_name);
+	CHECK_STR(obs_get_encoder_codec(id), expected_codec);
+	CHECK((obs_get_encoder_caps(id) & OBS_ENCODER_CAP_DYN_BITRATE) != 0);
+
+	obs_data_t *defaults = obs_encoder_defaults(id);
+	CHECK(defaults != NULL);
+	CHECK_STR(obs_data_get_string(defaults, "rate_control"), "CBR");
+	CHECK(obs_data_get_int(defaults, "bitrate") == 6000);
+	CHECK(obs_data_get_int(defaults, "max_bitrate") == 9000);
+	CHECK(obs_data_get_int(defaults, "cqp") == 23);
+	CHECK(obs_data_get_int(defaults, "icq_quality") == 23);
+	CHECK_STR(obs_data_get_string(defaults, "preset"), "medium");
+	CHECK(obs_data_get_int(defaults, "keyint_sec") == 0);
+	CHECK(obs_data_get_int(defaults, "bf") == 3);
+	CHECK_STR(obs_data_get_string(defaults, "ffmpeg_opts"), "");
+
+	obs_properties_t *props = obs_get_encoder_properties(id);
+	CHECK(props != NULL);
+
+	obs_property_t *rc_p = obs_properties_get(props, "rate_control");
+	obs_property_t *br_p = obs_properties_get(props, "bitrate");
+	obs_property_t *mbr_p = obs_properties_get(props, "max_bitrate");
+	obs_property_t *cqp_p = obs_properties_get(props, "cqp");
+	obs_property_t *icq_p = obs_properties_get(props, "icq_quality");
+	obs_property_t *preset_p = obs_properties_get(props, "preset");
+	obs_property_t *keyint_p = obs_properties_get(props, "keyint_sec");
+	obs_property_t *bf_p = obs_properties_get(props, "bf");
+	obs_property_t *opts_p = obs_properties_get(props, "ffmpeg_opts");
+
+	CHECK(rc_p && br_p && mbr_p && cqp_p && icq_p && preset_p && keyint_p && bf_p && opts_p);
+	CHECK(obs_property_list_item_count(rc_p) == 4);
+	CHECK(obs_property_list_item_count(preset_p) == 3);
+	CHECK_STR(obs_property_list_item_string(preset_p, 0), "low");
+	CHECK_STR(obs_property_list_item_string(preset_p, 1), "medium");
+	CHECK_STR(obs_property_list_item_string(preset_p, 2), "high");
+	CHECK(obs_property_int_max(cqp_p) == max_cqp);
+	CHECK(obs_property_int_max(icq_p) == 51);
+
+	obs_data_t *settings = obs_data_create();
+	obs_data_apply(settings, defaults);
+
+	/* CBR */
+	obs_data_set_string(settings, "rate_control", "CBR");
+	obs_properties_apply_settings(props, settings);
+	CHECK(obs_property_visible(br_p));
+	CHECK(!obs_property_visible(mbr_p));
+	CHECK(!obs_property_visible(cqp_p));
+	CHECK(!obs_property_visible(icq_p));
+
+	/* VBR */
+	obs_data_set_string(settings, "rate_control", "VBR");
+	obs_properties_apply_settings(props, settings);
+	CHECK(obs_property_visible(br_p));
+	CHECK(obs_property_visible(mbr_p));
+	CHECK(!obs_property_visible(cqp_p));
+	CHECK(!obs_property_visible(icq_p));
+
+	/* CQP */
+	obs_data_set_string(settings, "rate_control", "CQP");
+	obs_properties_apply_settings(props, settings);
+	CHECK(!obs_property_visible(br_p));
+	CHECK(!obs_property_visible(mbr_p));
+	CHECK(obs_property_visible(cqp_p));
+	CHECK(!obs_property_visible(icq_p));
+
+	/* ICQ */
+	obs_data_set_string(settings, "rate_control", "ICQ");
+	obs_properties_apply_settings(props, settings);
+	CHECK(!obs_property_visible(br_p));
+	CHECK(!obs_property_visible(mbr_p));
+	CHECK(!obs_property_visible(cqp_p));
+	CHECK(obs_property_visible(icq_p));
+
+	obs_data_release(settings);
+	obs_properties_destroy(props);
+	obs_data_release(defaults);
+}
+
+static void test_plugin_exports_and_locale(void)
+{
+	/* Verify compiled .so loads cleanly and exports every required OBS module symbol */
+	void *handle = dlopen(QSV_TEST_PLUGIN_PATH, RTLD_NOW | RTLD_LOCAL);
+	if (!handle) {
+		fprintf(stderr, "dlopen error: %s\n", dlerror());
+	}
+	CHECK(handle != NULL);
+	if (handle) {
+		uint32_t (*mod_ver)(void) = NULL;
+		const char *(*mod_name)(void) = NULL;
+		const char *(*mod_desc)(void) = NULL;
+		*(void **)(&mod_ver) = dlsym(handle, "obs_module_ver");
+		*(void **)(&mod_name) = dlsym(handle, "obs_module_name");
+		*(void **)(&mod_desc) = dlsym(handle, "obs_module_description");
+
+		CHECK(mod_ver != NULL);
+		CHECK(dlsym(handle, "obs_module_set_pointer") != NULL);
+		CHECK(dlsym(handle, "obs_module_load") != NULL);
+		CHECK(dlsym(handle, "obs_module_set_locale") != NULL);
+		CHECK(dlsym(handle, "obs_module_free_locale") != NULL);
+		CHECK(mod_name != NULL);
+		CHECK(mod_desc != NULL);
+
+		if (mod_ver)
+			CHECK(mod_ver() == LIBOBS_API_VER);
+		if (mod_name)
+			CHECK_STR(mod_name(), "FFmpeg QuickSync AV1/HEVC");
+
+		dlclose(handle);
+	}
+
+	/* Verify en-US.ini parses cleanly and contains all required keys */
+	char locale_path[512];
+	snprintf(locale_path, sizeof(locale_path), "%s/locale/en-US.ini", QSV_TEST_DATA_DIR);
+	lookup_t *lookup = text_lookup_create(locale_path);
+	CHECK(lookup != NULL);
+	if (lookup) {
+		const char *out = NULL;
+		CHECK(text_lookup_getstr(lookup, "FFmpegQSVAV1", &out) && strcmp(out, "FFmpeg QuickSync AV1") == 0);
+		CHECK(text_lookup_getstr(lookup, "FFmpegQSVHEVC", &out) && strcmp(out, "FFmpeg QuickSync HEVC") == 0);
+		CHECK(text_lookup_getstr(lookup, "RateControl", &out));
+		CHECK(text_lookup_getstr(lookup, "Bitrate", &out));
+		CHECK(text_lookup_getstr(lookup, "MaxBitrate", &out));
+		CHECK(text_lookup_getstr(lookup, "CQPQuality", &out));
+		CHECK(text_lookup_getstr(lookup, "ICQQuality", &out));
+		CHECK(text_lookup_getstr(lookup, "Preset", &out));
+		CHECK(text_lookup_getstr(lookup, "Preset.Low", &out));
+		CHECK(text_lookup_getstr(lookup, "Preset.Medium", &out));
+		CHECK(text_lookup_getstr(lookup, "Preset.High", &out));
+		CHECK(text_lookup_getstr(lookup, "Profile", &out));
+		CHECK(text_lookup_getstr(lookup, "Profile.Main", &out));
+		CHECK(text_lookup_getstr(lookup, "Profile.Main10", &out));
+		CHECK(text_lookup_getstr(lookup, "KeyframeIntervalSec", &out));
+		CHECK(text_lookup_getstr(lookup, "BFrames", &out));
+		CHECK(text_lookup_getstr(lookup, "FFmpegOpts", &out));
+		CHECK(text_lookup_getstr(lookup, "QSV.8bitUnsupportedHdr", &out));
+		CHECK(text_lookup_getstr(lookup, "QSV.16bitUnsupported", &out));
+		text_lookup_destroy(lookup);
+	}
+}
+
+static void verify_encoder_info_ui(const struct obs_encoder_info *info, const char *expected_id,
+				   const char *expected_codec, int max_cqp)
+{
+	CHECK_STR(info->id, expected_id);
+	CHECK(info->type == OBS_ENCODER_VIDEO);
+	CHECK_STR(info->codec, expected_codec);
+	CHECK((info->caps & OBS_ENCODER_CAP_DYN_BITRATE) != 0);
+	CHECK(info->get_name != NULL);
+	CHECK(info->create != NULL);
+	CHECK(info->destroy != NULL);
+	CHECK(info->encode != NULL);
+	CHECK(info->update != NULL);
+	CHECK(info->get_defaults != NULL);
+	CHECK(info->get_properties != NULL);
+	CHECK(info->get_extra_data != NULL);
+	CHECK(info->get_video_info != NULL);
+
+	obs_data_t *defaults = obs_data_create();
+	info->get_defaults(defaults);
+	CHECK_STR(obs_data_get_string(defaults, "rate_control"), "CBR");
+	CHECK(obs_data_get_int(defaults, "bitrate") == 6000);
+	CHECK(obs_data_get_int(defaults, "max_bitrate") == 9000);
+	CHECK(obs_data_get_int(defaults, "cqp") == 23);
+	CHECK(obs_data_get_int(defaults, "icq_quality") == 23);
+	CHECK_STR(obs_data_get_string(defaults, "preset"), "medium");
+	CHECK(obs_data_get_int(defaults, "keyint_sec") == 0);
+	CHECK(obs_data_get_int(defaults, "bf") == 3);
+	CHECK_STR(obs_data_get_string(defaults, "ffmpeg_opts"), "");
+
+	obs_properties_t *props = info->get_properties(NULL);
+	CHECK(props != NULL);
+
+	obs_property_t *rc_p = obs_properties_get(props, "rate_control");
+	obs_property_t *br_p = obs_properties_get(props, "bitrate");
+	obs_property_t *mbr_p = obs_properties_get(props, "max_bitrate");
+	obs_property_t *cqp_p = obs_properties_get(props, "cqp");
+	obs_property_t *icq_p = obs_properties_get(props, "icq_quality");
+	obs_property_t *preset_p = obs_properties_get(props, "preset");
+	obs_property_t *keyint_p = obs_properties_get(props, "keyint_sec");
+	obs_property_t *bf_p = obs_properties_get(props, "bf");
+	obs_property_t *opts_p = obs_properties_get(props, "ffmpeg_opts");
+
+	CHECK(rc_p && br_p && mbr_p && cqp_p && icq_p && preset_p && keyint_p && bf_p && opts_p);
+	CHECK(obs_property_list_item_count(rc_p) == 4);
+	CHECK_STR(obs_property_list_item_string(rc_p, 0), "CBR");
+	CHECK_STR(obs_property_list_item_string(rc_p, 1), "VBR");
+	CHECK_STR(obs_property_list_item_string(rc_p, 2), "CQP");
+	CHECK_STR(obs_property_list_item_string(rc_p, 3), "ICQ");
+	CHECK(obs_property_list_item_count(preset_p) == 3);
+	CHECK_STR(obs_property_list_item_string(preset_p, 0), "low");
+	CHECK_STR(obs_property_list_item_string(preset_p, 1), "medium");
+	CHECK_STR(obs_property_list_item_string(preset_p, 2), "high");
+	CHECK(obs_property_int_max(cqp_p) == max_cqp);
+	CHECK(obs_property_int_max(icq_p) == 51);
+	CHECK(obs_property_int_min(bf_p) == 0 && obs_property_int_max(bf_p) == 7);
+	CHECK(obs_property_int_min(keyint_p) == 0 && obs_property_int_max(keyint_p) == 20);
+
+	obs_property_t *profile_p = obs_properties_get(props, "profile");
+	if (strcmp(expected_codec, "hevc") == 0) {
+		CHECK_STR(obs_data_get_string(defaults, "profile"), "main");
+		CHECK(profile_p != NULL);
+		CHECK(obs_property_list_item_count(profile_p) == 2);
+		CHECK_STR(obs_property_list_item_string(profile_p, 0), "main");
+		CHECK_STR(obs_property_list_item_string(profile_p, 1), "main10");
+	} else {
+		CHECK(profile_p == NULL);
+	}
+
+	obs_data_t *settings = obs_data_create();
+	obs_data_apply(settings, defaults);
+
+	/* CBR */
+	obs_data_set_string(settings, "rate_control", "CBR");
+	obs_properties_apply_settings(props, settings);
+	CHECK(obs_property_visible(br_p));
+	CHECK(!obs_property_visible(mbr_p));
+	CHECK(!obs_property_visible(cqp_p));
+	CHECK(!obs_property_visible(icq_p));
+
+	/* VBR */
+	obs_data_set_string(settings, "rate_control", "VBR");
+	obs_properties_apply_settings(props, settings);
+	CHECK(obs_property_visible(br_p));
+	CHECK(obs_property_visible(mbr_p));
+	CHECK(!obs_property_visible(cqp_p));
+	CHECK(!obs_property_visible(icq_p));
+
+	/* CQP */
+	obs_data_set_string(settings, "rate_control", "CQP");
+	obs_properties_apply_settings(props, settings);
+	CHECK(!obs_property_visible(br_p));
+	CHECK(!obs_property_visible(mbr_p));
+	CHECK(obs_property_visible(cqp_p));
+	CHECK(!obs_property_visible(icq_p));
+
+	/* ICQ */
+	obs_data_set_string(settings, "rate_control", "ICQ");
+	obs_properties_apply_settings(props, settings);
+	CHECK(!obs_property_visible(br_p));
+	CHECK(!obs_property_visible(mbr_p));
+	CHECK(!obs_property_visible(cqp_p));
+	CHECK(obs_property_visible(icq_p));
+
+	obs_data_release(settings);
+	obs_properties_destroy(props);
+	obs_data_release(defaults);
+}
+
+static void test_libobs_plugin_loading(void)
+{
+	/* Always verify encoder UI callbacks directly (works headless too). */
+	verify_encoder_info_ui(&qsv_av1_encoder_info, "ffmpeg_qsv_av1", "av1", 63);
+	verify_encoder_info_ui(&qsv_hevc_encoder_info, "ffmpeg_qsv_hevc", "hevc", 51);
+
+	/* Full libobs module load test when a display server is available. */
+	if (!obs_startup("en-US", NULL, NULL)) {
+		printf("NOTE: skipping full obs_startup module registration test (no display server)\n");
+		return;
+	}
+
+	obs_module_t *mod = NULL;
+	int ret = obs_open_module(&mod, QSV_TEST_PLUGIN_PATH, QSV_TEST_DATA_DIR);
+	CHECK(ret == MODULE_SUCCESS);
+	CHECK(mod != NULL);
+
+	if (mod) {
+		CHECK(obs_init_module(mod));
+		verify_encoder_ui("ffmpeg_qsv_av1", "FFmpeg QuickSync AV1", "av1", 63);
+		verify_encoder_ui("ffmpeg_qsv_hevc", "FFmpeg QuickSync HEVC", "hevc", 51);
+	}
+
+	obs_shutdown();
+}
+
+int main(void)
+{
+	test_options_parser();
+	test_presets_and_formats();
+	test_codec_configuration(QSV_CODEC_AV1, "av1_qsv");
+	test_codec_configuration(QSV_CODEC_HEVC, "hevc_qsv");
+	test_plugin_exports_and_locale();
+	test_libobs_plugin_loading();
+
+	if (g_failures > 0) {
+		fprintf(stderr, "TOTAL FAILURES: %d\n", g_failures);
+		return 1;
+	}
+
+	printf("ALL QSV AV1 & HEVC TESTS PASSED!\n");
+	return 0;
+}

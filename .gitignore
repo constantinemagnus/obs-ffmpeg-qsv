@@ -1,0 +1,9 @@
+build/
+*.o
+*.so
+*.dll
+*.dylib
+compile_commands.json
+arch/src/
+arch/pkg/
+arch/*.pkg.tar.*

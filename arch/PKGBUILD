@@ -1,0 +1,33 @@
+# Maintainer: Constantine
+
+pkgname=obs-ffmpeg-qsv
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='FFmpeg Intel Quick Sync Video AV1 and HEVC encoder plugin for OBS Studio'
+arch=('x86_64')
+url='https://github.com/obsproject/obs-studio'
+license=('GPL-2.0-or-later')
+depends=('obs-studio' 'ffmpeg' 'glibc')
+makedepends=('cmake' 'ninja' 'pkgconf')
+optdepends=(
+	'vpl-gpu-rt: Intel oneVPL GPU runtime for modern Intel GPUs (12th Gen / Arc+)'
+	'intel-media-driver: Intel VA-API (iHD) driver required by QSV on Linux'
+)
+
+build() {
+	cmake -S "$startdir/.." -B "$srcdir/build" -G Ninja \
+		-DCMAKE_BUILD_TYPE=None \
+		-DCMAKE_INSTALL_PREFIX=/usr \
+		-DCMAKE_INSTALL_LIBDIR=lib \
+		-DBUILD_TESTS=ON
+	cmake --build "$srcdir/build"
+}
+
+check() {
+	ctest --test-dir "$srcdir/build" --output-on-failure
+}
+
+package() {
+	DESTDIR="$pkgdir" cmake --install "$srcdir/build"
+	install -Dm644 "$startdir/../README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+}
