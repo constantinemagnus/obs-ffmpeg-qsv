@@ -32,6 +32,7 @@
 
 #include <libavutil/error.h>
 #include <libavutil/frame.h>
+#include <libavutil/hwcontext.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 
@@ -60,6 +61,7 @@ struct qsv_encoder {
 	DARRAY(uint8_t) buffer;
 	DARRAY(uint8_t) header;
 	DARRAY(uint8_t) sei;
+	struct dstr qsv_device;
 
 	int height;
 	int64_t start_ts;
@@ -200,6 +202,67 @@ static void apply_custom_ffmpeg_opts(AVCodecContext *ctx, const char *ffmpeg_opt
 	qsv_free_ffmpeg_options(&opts);
 }
 
+static const char *qsv_resolve_rate_control(obs_data_t *settings, bool log_deprecated)
+{
+	const char *rc = obs_data_get_string(settings, "rate_control");
+	if (!rc || !*rc)
+		rc = "CBR";
+
+	if (obs_data_get_bool(settings, "cbr")) {
+		if (log_deprecated)
+			blog(LOG_WARNING, "[FFmpeg QSV] Deprecated \"cbr\" setting detected; forcing CBR rate control.");
+		rc = "CBR";
+	}
+	return rc;
+}
+
+static void qsv_apply_bitrate_rc(AVCodecContext *ctx, bool is_vbr, int bitrate, int max_bitrate, bool log_warnings,
+				 int *out_bitrate, int *out_max_bitrate)
+{
+	bitrate = bitrate > 0 ? clamp_int(bitrate, 50, 300000) : 6000;
+	if (is_vbr) {
+		if (max_bitrate > 300000)
+			max_bitrate = 300000;
+		if (max_bitrate < 0) {
+			max_bitrate = 0;
+		} else if (max_bitrate > 0 && max_bitrate <= bitrate) {
+			if (log_warnings) {
+				blog(LOG_WARNING,
+				     "[FFmpeg QSV] VBR max_bitrate (%d Kbps) must exceed bitrate (%d Kbps); "
+				     "letting QSV choose default max bitrate.",
+				     max_bitrate, bitrate);
+			}
+			max_bitrate = 0;
+		}
+
+		/* FFmpeg qsvenc.c selects MFX_RATECONTROL_VBR when bit_rate > 0,
+		 * rc_max_rate != bit_rate, and global_quality == 0. */
+		const int64_t rate = (int64_t)bitrate * 1000;
+		const int64_t max_rate = (int64_t)max_bitrate * 1000;
+		ctx->flags &= ~AV_CODEC_FLAG_QSCALE;
+		ctx->global_quality = 0;
+		ctx->bit_rate = rate;
+		ctx->rc_max_rate = max_rate;
+		ctx->rc_buffer_size = max_rate > 0 ? max_rate : rate;
+	} else {
+		max_bitrate = bitrate;
+
+		/* FFmpeg qsvenc.c selects MFX_RATECONTROL_CBR when bit_rate > 0
+		 * and rc_max_rate == bit_rate. */
+		const int64_t rate = (int64_t)bitrate * 1000;
+		ctx->flags &= ~AV_CODEC_FLAG_QSCALE;
+		ctx->global_quality = 0;
+		ctx->bit_rate = rate;
+		ctx->rc_max_rate = rate;
+		ctx->rc_buffer_size = rate;
+	}
+
+	if (out_bitrate)
+		*out_bitrate = bitrate;
+	if (out_max_bitrate)
+		*out_max_bitrate = max_bitrate;
+}
+
 bool qsv_configure_codec_context(AVCodecContext *ctx, enum qsv_codec_type codec, obs_data_t *settings,
 				 const struct video_output_info *voi, const struct video_scale_info *info,
 				 uint32_t width, uint32_t height, struct qsv_applied_config *out_cfg)
@@ -207,14 +270,7 @@ bool qsv_configure_codec_context(AVCodecContext *ctx, enum qsv_codec_type codec,
 	if (!ctx || !settings || !voi || !info)
 		return false;
 
-	const char *rc = obs_data_get_string(settings, "rate_control");
-	if (!rc || !*rc)
-		rc = "CBR";
-
-	if (obs_data_get_bool(settings, "cbr")) {
-		blog(LOG_WARNING, "[FFmpeg QSV] Deprecated \"cbr\" setting detected; forcing CBR rate control.");
-		rc = "CBR";
-	}
+	const char *rc = qsv_resolve_rate_control(settings, true);
 
 	int bitrate = (int)obs_data_get_int(settings, "bitrate");
 	int max_bitrate = (int)obs_data_get_int(settings, "max_bitrate");
@@ -234,7 +290,11 @@ bool qsv_configure_codec_context(AVCodecContext *ctx, enum qsv_codec_type codec,
 
 	ctx->width = (int)width;
 	ctx->height = (int)height;
-	ctx->time_base = (AVRational){(int)voi->fps_den, (int)voi->fps_num};
+	/* OBS supplies video frame->pts in units of 1/fps_num (stepping by fps_den
+	 * per frame, e.g. 0, 1001, 2002... at 59.94 fps). FFmpeg qsvenc.c uses
+	 * ctx->framerate for MFX FrameRateExtN/D and rescales pts/dts between
+	 * ctx->time_base and 90 kHz, so time_base must be {1, fps_num}. */
+	ctx->time_base = (AVRational){1, (int)voi->fps_num};
 	ctx->framerate = (AVRational){(int)voi->fps_num, (int)voi->fps_den};
 	ctx->pix_fmt = pix_fmt;
 	ctx->max_b_frames = bf;
@@ -304,43 +364,14 @@ bool qsv_configure_codec_context(AVCodecContext *ctx, enum qsv_codec_type codec,
 		ctx->rc_buffer_size = 0;
 	} else if (astrcmpi(rc, "VBR") == 0) {
 		canonical_rc = "VBR";
-		bitrate = bitrate > 0 ? clamp_int(bitrate, 50, 300000) : 6000;
-		if (max_bitrate > 0 && max_bitrate <= bitrate) {
-			blog(LOG_WARNING,
-			     "[FFmpeg QSV] VBR max_bitrate (%d Kbps) must exceed bitrate (%d Kbps); "
-			     "letting QSV choose default max bitrate.",
-			     max_bitrate, bitrate);
-			max_bitrate = 0;
-		} else if (max_bitrate > 300000) {
-			max_bitrate = 300000;
-		}
 		cqp = 0;
 		icq_quality = 0;
-
-		/* FFmpeg qsvenc.c selects MFX_RATECONTROL_VBR when bit_rate > 0,
-		 * rc_max_rate != bit_rate, and global_quality == 0. */
-		const int64_t rate = (int64_t)bitrate * 1000;
-		const int64_t max_rate = (int64_t)max_bitrate * 1000;
-		ctx->flags &= ~AV_CODEC_FLAG_QSCALE;
-		ctx->global_quality = 0;
-		ctx->bit_rate = rate;
-		ctx->rc_max_rate = max_rate;
-		ctx->rc_buffer_size = max_rate > 0 ? max_rate : rate;
+		qsv_apply_bitrate_rc(ctx, true, bitrate, max_bitrate, true, &bitrate, &max_bitrate);
 	} else {
 		canonical_rc = "CBR";
-		bitrate = bitrate > 0 ? clamp_int(bitrate, 50, 300000) : 6000;
-		max_bitrate = bitrate;
 		cqp = 0;
 		icq_quality = 0;
-
-		/* FFmpeg qsvenc.c selects MFX_RATECONTROL_CBR when bit_rate > 0
-		 * and rc_max_rate == bit_rate. */
-		const int64_t rate = (int64_t)bitrate * 1000;
-		ctx->flags &= ~AV_CODEC_FLAG_QSCALE;
-		ctx->global_quality = 0;
-		ctx->bit_rate = rate;
-		ctx->rc_max_rate = rate;
-		ctx->rc_buffer_size = rate;
+		qsv_apply_bitrate_rc(ctx, false, bitrate, max_bitrate, true, &bitrate, &max_bitrate);
 	}
 
 	if (codec == QSV_CODEC_AV1) {
@@ -374,10 +405,7 @@ bool qsv_apply_dynamic_bitrate(AVCodecContext *ctx, obs_data_t *settings)
 	if (!ctx || !settings)
 		return false;
 
-	const char *rc = obs_data_get_string(settings, "rate_control");
-	if (!rc || !*rc)
-		rc = "CBR";
-
+	const char *rc = qsv_resolve_rate_control(settings, false);
 	const bool cbr = astrcmpi(rc, "CBR") == 0;
 	const bool vbr = astrcmpi(rc, "VBR") == 0;
 	if (!cbr && !vbr)
@@ -386,26 +414,9 @@ bool qsv_apply_dynamic_bitrate(AVCodecContext *ctx, obs_data_t *settings)
 	int bitrate = (int)obs_data_get_int(settings, "bitrate");
 	if (bitrate <= 0)
 		return true;
-	bitrate = clamp_int(bitrate, 50, 300000);
 
-	const int64_t rate = (int64_t)bitrate * 1000;
-	if (cbr) {
-		ctx->bit_rate = rate;
-		ctx->rc_max_rate = rate;
-		ctx->rc_buffer_size = rate;
-	} else {
-		int max_bitrate = (int)obs_data_get_int(settings, "max_bitrate");
-		if (max_bitrate > 0 && max_bitrate <= bitrate)
-			max_bitrate = 0;
-		else if (max_bitrate > 300000)
-			max_bitrate = 300000;
-
-		const int64_t max_rate = (int64_t)max_bitrate * 1000;
-		ctx->bit_rate = rate;
-		ctx->rc_max_rate = max_rate;
-		ctx->rc_buffer_size = max_rate > 0 ? max_rate : rate;
-	}
-
+	int max_bitrate = (int)obs_data_get_int(settings, "max_bitrate");
+	qsv_apply_bitrate_rc(ctx, vbr, bitrate, max_bitrate, false, NULL, NULL);
 	return true;
 }
 
@@ -449,11 +460,47 @@ static void qsv_destroy(void *data)
 	da_free(enc->buffer);
 	da_free(enc->header);
 	da_free(enc->sei);
+	dstr_free(&enc->qsv_device);
 	bfree(enc);
+}
+
+static bool qsv_is_impl_name(const char *dev)
+{
+	return astrcmpi(dev, "auto_any") == 0 || astrcmpi(dev, "hw") == 0 || astrcmpi(dev, "hw_any") == 0 ||
+	       astrcmpi(dev, "hw2") == 0 || astrcmpi(dev, "hw3") == 0 || astrcmpi(dev, "hw4") == 0 ||
+	       astrcmpi(dev, "sw") == 0;
 }
 
 static bool qsv_init_codec(struct qsv_encoder *enc)
 {
+	if (enc->qsv_device.len > 0 && astrcmpi(enc->qsv_device.array, "auto") != 0) {
+		AVBufferRef *hw_device_ctx = NULL;
+		AVDictionary *hw_opts = NULL;
+		const char *device_arg = NULL;
+
+		if (qsv_is_impl_name(enc->qsv_device.array))
+			device_arg = enc->qsv_device.array;
+		else
+			av_dict_set(&hw_opts, "child_device", enc->qsv_device.array, 0);
+
+		int hw_ret = av_hwdevice_ctx_create(&hw_device_ctx, AV_HWDEVICE_TYPE_QSV, device_arg, hw_opts, 0);
+		av_dict_free(&hw_opts);
+		if (hw_ret < 0) {
+			warn("Failed to create QSV hardware device '%s': %s", enc->qsv_device.array,
+			     av_err2str(hw_ret));
+			if (!obs_encoder_get_last_error(enc->encoder)) {
+				struct dstr error_message = {0};
+				dstr_copy(&error_message, obs_module_text("Encoder.Error"));
+				dstr_replace(&error_message, "%1", enc->enc_name);
+				dstr_replace(&error_message, "%2", av_err2str(hw_ret));
+				obs_encoder_set_last_error(enc->encoder, error_message.array);
+				dstr_free(&error_message);
+			}
+			return false;
+		}
+		enc->context->hw_device_ctx = hw_device_ctx;
+	}
+
 	int ret = avcodec_open2(enc->context, enc->avcodec, NULL);
 	if (ret < 0) {
 		warn("Failed to open %s codec: %s", enc->avcodec->name, av_err2str(ret));
@@ -525,9 +572,14 @@ static bool qsv_update_initial(struct qsv_encoder *enc, obs_data_t *settings)
 
 	enc->height = enc->context->height;
 
+	const char *qsv_device = obs_data_get_string(settings, "qsv_device");
+	dstr_copy(&enc->qsv_device, qsv_device ? qsv_device : "");
+	dstr_depad(&enc->qsv_device);
+
 	const char *ffmpeg_opts = obs_data_get_string(settings, "ffmpeg_opts");
 	info("settings:\n"
 	     "\tencoder:      %s (%s)\n"
+	     "\tdevice:       %s\n"
 	     "\trate_control: %s\n"
 	     "\tbitrate:      %d\n"
 	     "\tmax_bitrate:  %d\n"
@@ -541,11 +593,10 @@ static bool qsv_update_initial(struct qsv_encoder *enc, obs_data_t *settings)
 	     "\theight:       %d\n"
 	     "\tfps:          %u/%u\n"
 	     "\tffmpeg opts:  %s",
-	     enc->enc_name, enc->avcodec->name, cfg.rate_control, cfg.bitrate, cfg.max_bitrate, cfg.cqp,
-	     cfg.effective_qp, cfg.icq_quality, cfg.preset, cfg.ffmpeg_preset, cfg.profile ? cfg.profile : "auto",
-	     enc->context->gop_size,
-	     enc->context->max_b_frames, enc->context->width, enc->context->height, voi->fps_num, voi->fps_den,
-	     ffmpeg_opts ? ffmpeg_opts : "");
+	     enc->enc_name, enc->avcodec->name, enc->qsv_device.len ? enc->qsv_device.array : "auto", cfg.rate_control,
+	     cfg.bitrate, cfg.max_bitrate, cfg.cqp, cfg.effective_qp, cfg.icq_quality, cfg.preset, cfg.ffmpeg_preset,
+	     cfg.profile ? cfg.profile : "auto", enc->context->gop_size, enc->context->max_b_frames,
+	     enc->context->width, enc->context->height, voi->fps_num, voi->fps_den, ffmpeg_opts ? ffmpeg_opts : "");
 
 	return qsv_init_codec(enc);
 }
@@ -829,6 +880,7 @@ static void qsv_defaults_internal(obs_data_t *settings)
 	obs_data_set_default_string(settings, "preset", "medium");
 	obs_data_set_default_int(settings, "keyint_sec", 0);
 	obs_data_set_default_int(settings, "bf", 3);
+	obs_data_set_default_string(settings, "qsv_device", "auto");
 	obs_data_set_default_string(settings, "ffmpeg_opts", "");
 }
 
@@ -922,6 +974,22 @@ static obs_properties_t *qsv_properties_internal(enum qsv_codec_type codec)
 	obs_property_int_set_suffix(p, " s");
 
 	obs_properties_add_int(props, "bf", obs_module_text("BFrames"), 0, 7, 1);
+
+	p = obs_properties_add_list(props, "qsv_device", obs_module_text("QSVDevice"), OBS_COMBO_TYPE_EDITABLE,
+				    OBS_COMBO_FORMAT_STRING);
+	obs_property_set_long_description(p, obs_module_text("QSVDevice.ToolTip"));
+	obs_property_list_add_string(p, "auto", "auto");
+#if defined(__linux__) || defined(__FreeBSD__)
+	os_glob_t *glob = NULL;
+	if (os_glob("/dev/dri/renderD*", 0, &glob) == 0 && glob) {
+		for (size_t i = 0; i < glob->gl_pathc; i++) {
+			const char *path = glob->gl_pathv[i].path;
+			if (path && *path)
+				obs_property_list_add_string(p, path, path);
+		}
+		os_globfree(glob);
+	}
+#endif
 
 	p = obs_properties_add_text(props, "ffmpeg_opts", obs_module_text("FFmpegOpts"), OBS_TEXT_DEFAULT);
 	obs_property_set_long_description(

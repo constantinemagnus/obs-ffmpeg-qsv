@@ -149,6 +149,8 @@ static void test_codec_configuration(enum qsv_codec_type codec_type, const char 
 		CHECK(qsv_configure_codec_context(ctx, codec_type, s, &voi, &info, 1920, 1080, &cfg));
 		CHECK(ctx->width == 1920);
 		CHECK(ctx->height == 1080);
+		CHECK(ctx->time_base.num == 1 && ctx->time_base.den == 60000);
+		CHECK(ctx->framerate.num == 60000 && ctx->framerate.den == 1001);
 		CHECK(ctx->pix_fmt == AV_PIX_FMT_NV12);
 		CHECK(ctx->bit_rate == 8000000);
 		CHECK(ctx->rc_max_rate == 8000000);
@@ -216,6 +218,32 @@ static void test_codec_configuration(enum qsv_codec_type codec_type, const char 
 		CHECK(ctx->bit_rate == 7500000);
 		CHECK(ctx->rc_max_rate == 15000000);
 		CHECK(ctx->rc_buffer_size == 15000000);
+
+		/* Negative max_bitrate and clamp-to-equal VBR guard */
+		obs_data_set_int(s, "bitrate", 6000);
+		obs_data_set_int(s, "max_bitrate", -500);
+		CHECK(qsv_apply_dynamic_bitrate(ctx, s));
+		CHECK(ctx->bit_rate == 6000000);
+		CHECK(ctx->rc_max_rate == 0);
+		CHECK(ctx->rc_buffer_size == 6000000);
+
+		obs_data_set_int(s, "bitrate", 300000);
+		obs_data_set_int(s, "max_bitrate", 400000);
+		CHECK(qsv_apply_dynamic_bitrate(ctx, s));
+		CHECK(ctx->bit_rate == 300000000);
+		CHECK(ctx->rc_max_rate == 0);
+		CHECK(ctx->rc_buffer_size == 300000000);
+
+		/* Deprecated cbr=true must stay CBR across both create and dynamic update */
+		obs_data_set_bool(s, "cbr", true);
+		obs_data_set_string(s, "rate_control", "VBR");
+		obs_data_set_int(s, "bitrate", 5000);
+		obs_data_set_int(s, "max_bitrate", 12000);
+		CHECK(qsv_configure_codec_context(ctx, codec_type, s, &voi, &info, 1920, 1080, NULL));
+		CHECK(ctx->bit_rate == 5000000 && ctx->rc_max_rate == 5000000);
+		obs_data_set_int(s, "bitrate", 8500);
+		CHECK(qsv_apply_dynamic_bitrate(ctx, s));
+		CHECK(ctx->bit_rate == 8500000 && ctx->rc_max_rate == 8500000 && ctx->rc_buffer_size == 8500000);
 
 		obs_data_release(s);
 		avcodec_free_context(&ctx);
@@ -388,6 +416,7 @@ static void verify_encoder_ui(const char *id, const char *expected_name, const c
 	CHECK_STR(obs_data_get_string(defaults, "preset"), "medium");
 	CHECK(obs_data_get_int(defaults, "keyint_sec") == 0);
 	CHECK(obs_data_get_int(defaults, "bf") == 3);
+	CHECK_STR(obs_data_get_string(defaults, "qsv_device"), "auto");
 	CHECK_STR(obs_data_get_string(defaults, "ffmpeg_opts"), "");
 
 	obs_properties_t *props = obs_get_encoder_properties(id);
@@ -401,9 +430,10 @@ static void verify_encoder_ui(const char *id, const char *expected_name, const c
 	obs_property_t *preset_p = obs_properties_get(props, "preset");
 	obs_property_t *keyint_p = obs_properties_get(props, "keyint_sec");
 	obs_property_t *bf_p = obs_properties_get(props, "bf");
+	obs_property_t *dev_p = obs_properties_get(props, "qsv_device");
 	obs_property_t *opts_p = obs_properties_get(props, "ffmpeg_opts");
 
-	CHECK(rc_p && br_p && mbr_p && cqp_p && icq_p && preset_p && keyint_p && bf_p && opts_p);
+	CHECK(rc_p && br_p && mbr_p && cqp_p && icq_p && preset_p && keyint_p && bf_p && dev_p && opts_p);
 	CHECK(obs_property_list_item_count(rc_p) == 4);
 	CHECK(obs_property_list_item_count(preset_p) == 7);
 	CHECK_STR(obs_property_list_item_string(preset_p, 0), "veryslow");
@@ -515,6 +545,8 @@ static void test_plugin_exports_and_locale(void)
 		CHECK(text_lookup_getstr(lookup, "Profile.Main10", &out));
 		CHECK(text_lookup_getstr(lookup, "KeyframeIntervalSec", &out));
 		CHECK(text_lookup_getstr(lookup, "BFrames", &out));
+		CHECK(text_lookup_getstr(lookup, "QSVDevice", &out));
+		CHECK(text_lookup_getstr(lookup, "QSVDevice.ToolTip", &out));
 		CHECK(text_lookup_getstr(lookup, "FFmpegOpts", &out));
 		CHECK(text_lookup_getstr(lookup, "FFmpegOpts.ToolTip.AV1", &out));
 		CHECK(text_lookup_getstr(lookup, "FFmpegOpts.ToolTip.HEVC", &out));
@@ -553,6 +585,7 @@ static void verify_encoder_info_ui(const struct obs_encoder_info *info, const ch
 	CHECK_STR(obs_data_get_string(defaults, "preset"), "medium");
 	CHECK(obs_data_get_int(defaults, "keyint_sec") == 0);
 	CHECK(obs_data_get_int(defaults, "bf") == 3);
+	CHECK_STR(obs_data_get_string(defaults, "qsv_device"), "auto");
 	CHECK_STR(obs_data_get_string(defaults, "ffmpeg_opts"), "");
 
 	obs_properties_t *props = info->get_properties(NULL);
@@ -566,9 +599,12 @@ static void verify_encoder_info_ui(const struct obs_encoder_info *info, const ch
 	obs_property_t *preset_p = obs_properties_get(props, "preset");
 	obs_property_t *keyint_p = obs_properties_get(props, "keyint_sec");
 	obs_property_t *bf_p = obs_properties_get(props, "bf");
+	obs_property_t *dev_p = obs_properties_get(props, "qsv_device");
 	obs_property_t *opts_p = obs_properties_get(props, "ffmpeg_opts");
 
-	CHECK(rc_p && br_p && mbr_p && cqp_p && icq_p && preset_p && keyint_p && bf_p && opts_p);
+	CHECK(rc_p && br_p && mbr_p && cqp_p && icq_p && preset_p && keyint_p && bf_p && dev_p && opts_p);
+	CHECK(obs_property_list_item_count(dev_p) >= 1);
+	CHECK_STR(obs_property_list_item_string(dev_p, 0), "auto");
 	CHECK(obs_property_list_item_count(rc_p) == 4);
 	CHECK_STR(obs_property_list_item_string(rc_p, 0), "CBR");
 	CHECK_STR(obs_property_list_item_string(rc_p, 1), "VBR");
