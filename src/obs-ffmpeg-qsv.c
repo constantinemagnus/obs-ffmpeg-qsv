@@ -300,7 +300,7 @@ static const char *qsv_resolve_rate_control(obs_data_t *settings, bool log_depre
 }
 
 static void qsv_apply_bitrate_rc(AVCodecContext *ctx, bool is_vbr, int bitrate, int max_bitrate, bool log_warnings,
-				 int *out_bitrate, int *out_max_bitrate)
+				 bool set_buffer_size, int *out_bitrate, int *out_max_bitrate)
 {
 	bitrate = bitrate > 0 ? clamp_int(bitrate, 50, 300000) : 6000;
 	if (is_vbr) {
@@ -326,7 +326,8 @@ static void qsv_apply_bitrate_rc(AVCodecContext *ctx, bool is_vbr, int bitrate, 
 		ctx->global_quality = 0;
 		ctx->bit_rate = rate;
 		ctx->rc_max_rate = max_rate;
-		ctx->rc_buffer_size = max_rate > 0 ? max_rate : rate;
+		if (set_buffer_size)
+			ctx->rc_buffer_size = max_rate > 0 ? max_rate : rate;
 	} else {
 		max_bitrate = bitrate;
 
@@ -337,7 +338,8 @@ static void qsv_apply_bitrate_rc(AVCodecContext *ctx, bool is_vbr, int bitrate, 
 		ctx->global_quality = 0;
 		ctx->bit_rate = rate;
 		ctx->rc_max_rate = rate;
-		ctx->rc_buffer_size = rate;
+		if (set_buffer_size)
+			ctx->rc_buffer_size = rate;
 	}
 
 	if (out_bitrate)
@@ -449,12 +451,12 @@ bool qsv_configure_codec_context(AVCodecContext *ctx, enum qsv_codec_type codec,
 		canonical_rc = "VBR";
 		cqp = 0;
 		icq_quality = 0;
-		qsv_apply_bitrate_rc(ctx, true, bitrate, max_bitrate, true, &bitrate, &max_bitrate);
+		qsv_apply_bitrate_rc(ctx, true, bitrate, max_bitrate, true, true, &bitrate, &max_bitrate);
 	} else {
 		canonical_rc = "CBR";
 		cqp = 0;
 		icq_quality = 0;
-		qsv_apply_bitrate_rc(ctx, false, bitrate, max_bitrate, true, &bitrate, &max_bitrate);
+		qsv_apply_bitrate_rc(ctx, false, bitrate, max_bitrate, true, true, &bitrate, &max_bitrate);
 	}
 
 	if (codec == QSV_CODEC_AV1) {
@@ -488,6 +490,11 @@ bool qsv_apply_dynamic_bitrate(AVCodecContext *ctx, obs_data_t *settings)
 	if (!ctx || !settings)
 		return false;
 
+	/* Ignore live updates if the active session was not opened in CBR/VBR mode
+	 * (e.g. CQP/ICQ), since MFXVideoENCODE_Reset rejects RateControlMethod changes. */
+	if (ctx->bit_rate <= 0)
+		return true;
+
 	const char *rc = qsv_resolve_rate_control(settings, false);
 	const bool cbr = astrcmpi(rc, "CBR") == 0;
 	const bool vbr = astrcmpi(rc, "VBR") == 0;
@@ -499,7 +506,12 @@ bool qsv_apply_dynamic_bitrate(AVCodecContext *ctx, obs_data_t *settings)
 		return true;
 
 	int max_bitrate = (int)obs_data_get_int(settings, "max_bitrate");
-	qsv_apply_bitrate_rc(ctx, vbr, bitrate, max_bitrate, false, NULL, NULL);
+
+	/* Intel oneVPL (vpl-gpu-rt) MFXVideoENCODE_Reset requires BufferSizeInKB
+	 * and InitialDelayInKB to remain unchanged across live bitrate resets
+	 * (otherwise returning MFX_ERR_INCOMPATIBLE_VIDEO_PARAM / EINVAL).
+	 * Keep ctx->rc_buffer_size constant and update only bit_rate / rc_max_rate. */
+	qsv_apply_bitrate_rc(ctx, vbr, bitrate, max_bitrate, false, false, NULL, NULL);
 	return true;
 }
 

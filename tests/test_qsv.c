@@ -278,13 +278,13 @@ static void test_codec_configuration(enum qsv_codec_type codec_type, const char 
 		CHECK(ctx->rc_max_rate == 0);
 		CHECK(ctx->rc_buffer_size == 6000000);
 
-		/* Dynamic bitrate update */
+		/* Dynamic bitrate update must preserve initial rc_buffer_size for MFXVideoENCODE_Reset */
 		obs_data_set_int(s, "bitrate", 7500);
 		obs_data_set_int(s, "max_bitrate", 15000);
 		CHECK(qsv_apply_dynamic_bitrate(ctx, s));
 		CHECK(ctx->bit_rate == 7500000);
 		CHECK(ctx->rc_max_rate == 15000000);
-		CHECK(ctx->rc_buffer_size == 15000000);
+		CHECK(ctx->rc_buffer_size == 6000000);
 
 		/* Negative max_bitrate and clamp-to-equal VBR guard */
 		obs_data_set_int(s, "bitrate", 6000);
@@ -299,18 +299,18 @@ static void test_codec_configuration(enum qsv_codec_type codec_type, const char 
 		CHECK(qsv_apply_dynamic_bitrate(ctx, s));
 		CHECK(ctx->bit_rate == 300000000);
 		CHECK(ctx->rc_max_rate == 0);
-		CHECK(ctx->rc_buffer_size == 300000000);
+		CHECK(ctx->rc_buffer_size == 6000000);
 
-		/* Deprecated cbr=true must stay CBR across both create and dynamic update */
+		/* Deprecated cbr=true must stay CBR across both create and dynamic update, preserving rc_buffer_size */
 		obs_data_set_bool(s, "cbr", true);
 		obs_data_set_string(s, "rate_control", "VBR");
 		obs_data_set_int(s, "bitrate", 5000);
 		obs_data_set_int(s, "max_bitrate", 12000);
 		CHECK(qsv_configure_codec_context(ctx, codec_type, s, &voi, &info, 1920, 1080, NULL));
-		CHECK(ctx->bit_rate == 5000000 && ctx->rc_max_rate == 5000000);
+		CHECK(ctx->bit_rate == 5000000 && ctx->rc_max_rate == 5000000 && ctx->rc_buffer_size == 5000000);
 		obs_data_set_int(s, "bitrate", 8500);
 		CHECK(qsv_apply_dynamic_bitrate(ctx, s));
-		CHECK(ctx->bit_rate == 8500000 && ctx->rc_max_rate == 8500000 && ctx->rc_buffer_size == 8500000);
+		CHECK(ctx->bit_rate == 8500000 && ctx->rc_max_rate == 8500000 && ctx->rc_buffer_size == 5000000);
 
 		obs_data_release(s);
 		avcodec_free_context(&ctx);
@@ -335,6 +335,12 @@ static void test_codec_configuration(enum qsv_codec_type codec_type, const char 
 		int64_t val = -1;
 		CHECK(av_opt_get_int(ctx->priv_data, "preset", 0, &val) == 0);
 		CHECK(val == 4); /* medium */
+
+		/* Dynamic update on a CQP session must not mutate bit_rate */
+		obs_data_set_string(s, "rate_control", "CBR");
+		obs_data_set_int(s, "bitrate", 8000);
+		CHECK(qsv_apply_dynamic_bitrate(ctx, s));
+		CHECK(ctx->bit_rate == 0 && ctx->rc_max_rate == 0 && ctx->rc_buffer_size == 0);
 
 		obs_data_release(s);
 		avcodec_free_context(&ctx);
