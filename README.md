@@ -26,15 +26,16 @@ Built following official OBS Studio `plugins/obs-ffmpeg` conventions and verifie
   - `Main 10 (10-bit)` (`main10` — requests `P010` 10-bit frames from OBS automatically)
 - **Max B-frames** (`bf`, `0–7`, default `3`)
 - **Keyframe Interval** (`keyint_sec`, `0–20 s`, `0 = auto`)
+- **QSV Device** (`qsv_device`, default `auto`): select a specific GPU on multi-GPU systems (auto-lists `/dev/dri/renderD*` on Linux, or accepts a Windows adapter index like `0`/`1` or FFmpeg QSV impl like `hw`/`hw2`).
 - **Custom FFmpeg Options** (`ffmpeg_opts`): space-separated `option=value` pairs (supports quoted values and dictionary values such as `qsv_params=key1=val1:key2=val2`), applied after GUI settings so any `av1_qsv`, `hevc_qsv`, or `AVCodecContext` option can be tuned or overridden.
-- **8-bit (`NV12`) and 10-bit (`P010` / HDR Rec. 2100 PQ & HLG)** support (automatically selects `main10` profile for 10-bit HEVC).
+- **8-bit (`NV12`) and 10-bit (`P010` / HDR Rec. 2100 PQ & HLG)** support (automatically selects `main10` profile for 10-bit HEVC and attaches HDR10 Mastering Display & Content Light Level metadata for Rec. 2100 PQ).
 - **Dynamic Bitrate** (`OBS_ENCODER_CAP_DYN_BITRATE`) support for live CBR/VBR bitrate changes.
 
 ## Prerequisites
 
 - CMake >= 3.22
 - C17 compiler (GCC or Clang)
-- OBS Studio development headers (`libobs`)
+- OBS Studio development headers (`libobs`) and `simde` (SIMD Everywhere headers required by `libobs`)
 - FFmpeg development libraries (`libavcodec`, `libavutil`) built with `--enable-libvpl` (or `--enable-libmfx`)
 - Intel GPU + Intel Media Driver (`iHD`) / oneVPL runtime (`vpl-gpu-rt` on Linux)
 

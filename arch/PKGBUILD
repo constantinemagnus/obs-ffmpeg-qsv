@@ -8,7 +8,7 @@ arch=('x86_64')
 url='https://github.com/constantinemagnus/obs-ffmpeg-qsv'
 license=('GPL-2.0-or-later')
 depends=('obs-studio' 'ffmpeg' 'glibc')
-makedepends=('cmake' 'ninja' 'pkgconf' 'git')
+makedepends=('cmake' 'ninja' 'pkgconf' 'git' 'simde')
 optdepends=(
 	'vpl-gpu-rt: Intel oneVPL GPU runtime for modern Intel GPUs (12th Gen / Arc+)'
 	'intel-media-driver: Intel VA-API (iHD) driver required by QSV on Linux'
