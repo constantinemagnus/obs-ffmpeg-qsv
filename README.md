@@ -34,7 +34,7 @@ Built following official OBS Studio `plugins/obs-ffmpeg` conventions and verifie
 ## Prerequisites
 
 - CMake >= 3.22
-- C17 compiler (GCC or Clang)
+- C17 compiler (GCC, Clang, or MSVC)
 - OBS Studio development headers (`libobs`) and `simde` (SIMD Everywhere headers required by `libobs`)
 - FFmpeg development libraries (`libavcodec`, `libavutil`) built with `--enable-libvpl` (or `--enable-libmfx`)
 - Intel GPU + Intel Media Driver (`iHD`) / oneVPL runtime (`vpl-gpu-rt` on Linux)
@@ -70,6 +70,29 @@ cp -r data/* ~/.config/obs-studio/plugins/obs-ffmpeg-qsv/data/
 ```bash
 sudo cmake --install build --prefix /usr
 ```
+
+### Windows (Advanced / Custom FFmpeg Builds Only)
+
+> **Note:** Official OBS Studio builds for Windows bundle FFmpeg *without* `--enable-libvpl` (or `--enable-libmfx`), so this plugin will load but register no encoders on a stock Windows OBS install. Most Windows users should use OBS Studio's built-in **QuickSync AV1 / HEVC** (`obs-qsv11`) encoder instead, which uses Intel oneVPL and D3D11 zero-copy textures natively.
+
+If you are running a custom Windows OBS/FFmpeg build whose `avcodec` DLL is compiled with `--enable-libvpl`, build with MSVC + CMake pointing `CMAKE_PREFIX_PATH` at your `libobs`, `obs-deps` (`simde`, `w32-pthreads`), and QSV-enabled FFmpeg dev prefix:
+
+```powershell
+cmake -B build -G "Visual Studio 17 2022" -A x64 `
+  -DCMAKE_PREFIX_PATH="C:\path\to\obs-deps;C:\path\to\libobs;C:\path\to\ffmpeg-qsv"
+cmake --build build --config RelWithDebInfo
+```
+
+Then copy the built DLL and locale files into OBS Studio's Windows plugin directory:
+
+```powershell
+New-Item -ItemType Directory -Force "$env:ProgramData\obs-studio\plugins\obs-ffmpeg-qsv\bin\64bit"
+New-Item -ItemType Directory -Force "$env:ProgramData\obs-studio\plugins\obs-ffmpeg-qsv\data"
+Copy-Item build\RelWithDebInfo\obs-ffmpeg-qsv.dll "$env:ProgramData\obs-studio\plugins\obs-ffmpeg-qsv\bin\64bit\"
+Copy-Item -Recurse data\* "$env:ProgramData\obs-studio\plugins\obs-ffmpeg-qsv\data\"
+```
+
+*(On multi-GPU Windows systems, set **QSV Device** to the D3D11 adapter index such as `0` or `1`, or an FFmpeg QSV impl like `hw`/`hw2`.)*
 
 ## Custom FFmpeg Options Examples
 
