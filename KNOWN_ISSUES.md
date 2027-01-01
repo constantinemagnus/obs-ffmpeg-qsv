@@ -17,8 +17,8 @@ Tracked edge cases and intentional trade-offs identified during pre-release code
 - **`settings:` startup log shows pre-`ffmpeg_opts` UI values** (`src/obs-ffmpeg-qsv.c`, `qsv_update_initial`):
   Custom `ffmpeg_opts` are applied last and printed on the `ffmpeg opts:` line, while summary fields like `preset`/`profile` reflect the base UI settings (except `gop_size` and `max_b_frames`, which are read from `AVCodecContext`).
 
-- **AV1 keyframe detection relies on `AV_PKT_FLAG_KEY`** (`src/obs-ffmpeg-qsv.c`, `qsv_encode`):
-  HEVC falls back to `obs_hevc_keyframe()`, whereas AV1 uses `AV_PKT_FLAG_KEY` set by FFmpeg `qsvenc.c` from `MFX_FRAMETYPE_IDR`. Revisit if any FFmpeg/oneVPL version fails to flag AV1 keyframes.
+- **AV1 keyframe detection (RESOLVED)** (`src/obs-ffmpeg-qsv.c`, `qsv_av1_keyframe`, `qsv_encode`):
+  Previously relied solely on `AV_PKT_FLAG_KEY`; now falls back to `qsv_av1_keyframe()` OBU inspection (mirroring `obs_hevc_keyframe()` for HEVC), and explicit `keyint_sec > 0` sets `AV_CODEC_FLAG_CLOSED_GOP`, `forced_idr=1`, and `adaptive_i=0` to enforce strict IDR intervals.
 
 - **Single-drain `EAGAIN` retry path** (`src/obs-ffmpeg-qsv.c`, `qsv_encode`):
   Defensive handling only; FFmpeg's `ff_encode_encode_cb` consumes `buffer_frame` on simple encoders like QSV, so `avcodec_send_frame` returning `EAGAIN` after a drain is effectively unreachable.

@@ -40,3 +40,4 @@ bool qsv_configure_codec_context(AVCodecContext *ctx, enum qsv_codec_type codec,
 bool qsv_apply_dynamic_bitrate(AVCodecContext *ctx, obs_data_t *settings);
 bool qsv_attach_hdr_pq_metadata(AVFrame *frame, float hdr_nominal_peak_level);
 int qsv_prepare_frame_buffer(AVFrame *frame, int align);
+bool qsv_av1_keyframe(const uint8_t *data, size_t size);

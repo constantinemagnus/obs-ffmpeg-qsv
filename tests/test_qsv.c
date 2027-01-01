@@ -226,6 +226,7 @@ static void test_codec_configuration(enum qsv_codec_type codec_type, const char 
 		CHECK((ctx->flags & AV_CODEC_FLAG_QSCALE) == 0);
 		CHECK(ctx->max_b_frames == 2);
 		CHECK(ctx->gop_size == (2 * 60000 / 1001));
+		CHECK((ctx->flags & AV_CODEC_FLAG_CLOSED_GOP) != 0);
 		CHECK(ctx->color_primaries == AVCOL_PRI_BT709);
 		CHECK(ctx->color_trc == AVCOL_TRC_BT709);
 		CHECK(ctx->colorspace == AVCOL_SPC_BT709);
@@ -239,11 +240,40 @@ static void test_codec_configuration(enum qsv_codec_type codec_type, const char 
 		int64_t val = -1;
 		CHECK(av_opt_get_int(ctx->priv_data, "preset", 0, &val) == 0);
 		CHECK(val == 7); /* veryfast */
+		CHECK(av_opt_get_int(ctx->priv_data, "forced_idr", 0, &val) == 0);
+		CHECK(val == 1);
+		CHECK(av_opt_get_int(ctx->priv_data, "adaptive_i", 0, &val) == 0);
+		CHECK(val == 0);
 		CHECK(av_opt_get_int(ctx->priv_data, "profile", 0, &val) == 0);
 		if (codec_type == QSV_CODEC_HEVC)
 			CHECK(val == 1); /* main */
 		else
 			CHECK(val == 0); /* unknown/auto left untouched for av1_qsv */
+
+		/* Custom ffmpeg_opts must still be able to override keyint_sec strict-GOP defaults */
+		obs_data_set_string(s, "ffmpeg_opts", "forced_idr=0 adaptive_i=1");
+		CHECK(qsv_configure_codec_context(ctx, codec_type, s, &voi, &info, 1920, 1080, &cfg));
+		CHECK(av_opt_get_int(ctx->priv_data, "forced_idr", 0, &val) == 0 && val == 0);
+		CHECK(av_opt_get_int(ctx->priv_data, "adaptive_i", 0, &val) == 0 && val == 1);
+
+		obs_data_release(s);
+		avcodec_free_context(&ctx);
+	}
+
+	/* 1b. keyint_sec == 0 (auto) leaves closed GOP, forced_idr, and adaptive_i at defaults */
+	{
+		AVCodecContext *ctx = alloc_ctx(ffmpeg_name);
+		obs_data_t *s = obs_data_create();
+		obs_data_set_string(s, "rate_control", "CBR");
+		obs_data_set_int(s, "bitrate", 8000);
+		obs_data_set_int(s, "keyint_sec", 0);
+
+		CHECK(qsv_configure_codec_context(ctx, codec_type, s, &voi, &info, 1920, 1080, NULL));
+		CHECK((ctx->flags & AV_CODEC_FLAG_CLOSED_GOP) == 0);
+
+		int64_t val = -99;
+		CHECK(av_opt_get_int(ctx->priv_data, "forced_idr", 0, &val) == 0 && val == 0);
+		CHECK(av_opt_get_int(ctx->priv_data, "adaptive_i", 0, &val) == 0 && val == -1);
 
 		obs_data_release(s);
 		avcodec_free_context(&ctx);
@@ -773,11 +803,57 @@ static void test_libobs_plugin_loading(void)
 	obs_shutdown();
 }
 
+static void test_av1_keyframe_parser(void)
+{
+	/* Null / empty */
+	CHECK(!qsv_av1_keyframe(NULL, 0));
+	const uint8_t empty = 0;
+	CHECK(!qsv_av1_keyframe(&empty, 0));
+
+	/* OBU_TEMPORAL_DELIMITER (type=2, size=0) + OBU_SEQUENCE_HEADER (type=1, size=2) +
+	 * OBU_FRAME (type=6, size=2, show_existing=0, frame_type=KEY(0), show_frame=1 => 0x10) */
+	const uint8_t seq_plus_key[] = {0x12, 0x00, 0x0a, 0x02, 0x00, 0x00, 0x32, 0x02, 0x10, 0x00};
+	CHECK(qsv_av1_keyframe(seq_plus_key, sizeof(seq_plus_key)));
+
+	/* OBU_FRAME_HEADER (type=3, has_size=1, size=1, KEY + show=1 => 0x10) */
+	const uint8_t fh_key[] = {0x1a, 0x01, 0x10};
+	CHECK(qsv_av1_keyframe(fh_key, sizeof(fh_key)));
+
+	/* OBU_FRAME (type=6, INTER(1) + show=1 => 0x30) */
+	const uint8_t inter_frame[] = {0x32, 0x02, 0x30, 0x00};
+	CHECK(!qsv_av1_keyframe(inter_frame, sizeof(inter_frame)));
+
+	/* OBU_FRAME (type=6, KEY(0) + show=0 => 0x00): unshown reference-only keyframe */
+	const uint8_t unshown_key[] = {0x32, 0x02, 0x00, 0x00};
+	CHECK(!qsv_av1_keyframe(unshown_key, sizeof(unshown_key)));
+
+	/* OBU_FRAME (type=6, show_existing_frame=1 => 0x80) */
+	const uint8_t show_existing[] = {0x32, 0x01, 0x80};
+	CHECK(!qsv_av1_keyframe(show_existing, sizeof(show_existing)));
+
+	/* OBU_SEQUENCE_HEADER with reduced_still_picture_header=1 (bit 3 => 0x08) + OBU_FRAME */
+	const uint8_t reduced_still[] = {0x0a, 0x01, 0x08, 0x32, 0x01, 0xff};
+	CHECK(qsv_av1_keyframe(reduced_still, sizeof(reduced_still)));
+
+	/* OBU_FRAME with has_size=0 (extends to end of buffer) and extension header (has_ext=1) */
+	const uint8_t no_size_ext_key[] = {0x34, 0x00, 0x10, 0xab};
+	CHECK(qsv_av1_keyframe(no_size_ext_key, sizeof(no_size_ext_key)));
+
+	/* Malformed: forbidden bit set (0x80), truncated size, or size exceeding buffer */
+	const uint8_t forbidden[] = {0xb2, 0x01, 0x10};
+	CHECK(!qsv_av1_keyframe(forbidden, sizeof(forbidden)));
+	const uint8_t trunc_leb[] = {0x32, 0x80};
+	CHECK(!qsv_av1_keyframe(trunc_leb, sizeof(trunc_leb)));
+	const uint8_t oob_size[] = {0x32, 0x10, 0x10};
+	CHECK(!qsv_av1_keyframe(oob_size, sizeof(oob_size)));
+}
+
 int main(void)
 {
 	test_options_parser();
 	test_presets_and_formats();
 	test_hdr_metadata_and_frame_buffer();
+	test_av1_keyframe_parser();
 	test_codec_configuration(QSV_CODEC_AV1, "av1_qsv");
 	test_codec_configuration(QSV_CODEC_HEVC, "hevc_qsv");
 	test_plugin_exports_and_locale();

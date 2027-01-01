@@ -393,6 +393,10 @@ bool qsv_configure_codec_context(AVCodecContext *ctx, enum qsv_codec_type codec,
 		else if (gop > INT_MAX)
 			gop = INT_MAX;
 		ctx->gop_size = (int)gop;
+		/* Enforce closed GOP boundaries so QSV does not reference across keyframes. */
+		ctx->flags |= AV_CODEC_FLAG_CLOSED_GOP;
+	} else {
+		ctx->flags &= ~AV_CODEC_FLAG_CLOSED_GOP;
 	}
 
 	const char *profile = NULL;
@@ -411,6 +415,12 @@ bool qsv_configure_codec_context(AVCodecContext *ctx, enum qsv_codec_type codec,
 		if (profile)
 			av_opt_set(ctx->priv_data, "profile", profile, 0);
 		av_opt_set(ctx->priv_data, "preset", ffmpeg_preset, 0);
+		if (keyint_sec > 0) {
+			/* Lock fixed keyframe spacing when keyint_sec is explicitly requested
+			 * (can still be overridden via custom ffmpeg_opts below). */
+			av_opt_set_int(ctx->priv_data, "forced_idr", 1, 0);
+			av_opt_set_int(ctx->priv_data, "adaptive_i", 0, 0);
+		}
 	}
 
 	int effective_qp = 0;
@@ -796,6 +806,68 @@ static inline void copy_frame_data(AVFrame *pic, const struct encoder_frame *fra
 	}
 }
 
+bool qsv_av1_keyframe(const uint8_t *data, size_t size)
+{
+	if (!data || size == 0)
+		return false;
+
+	bool reduced_still_picture = false;
+	size_t pos = 0;
+
+	while (pos < size) {
+		const uint8_t hdr = data[pos++];
+		if (hdr & 0x80) /* obu_forbidden_bit must be 0 */
+			return false;
+
+		const uint8_t obu_type = (hdr >> 3) & 0x0f;
+		const bool has_ext = (hdr >> 2) & 1;
+		const bool has_size = (hdr >> 1) & 1;
+
+		if (has_ext) {
+			if (pos >= size)
+				return false;
+			pos++;
+		}
+
+		size_t obu_size = size - pos;
+		if (has_size) {
+			uint64_t val = 0;
+			bool terminated = false;
+			for (unsigned int i = 0; i < 8 && pos < size; i++) {
+				const uint8_t b = data[pos++];
+				val |= (uint64_t)(b & 0x7f) << (i * 7);
+				if (!(b & 0x80)) {
+					terminated = true;
+					break;
+				}
+			}
+			if (!terminated || val > (uint64_t)(size - pos))
+				return false;
+			obu_size = (size_t)val;
+		}
+
+		if (obu_type == 1 /* OBU_SEQUENCE_HEADER */ && obu_size >= 1) {
+			/* seq_profile(3) | still_picture(1) | reduced_still_picture_header(1) */
+			reduced_still_picture = ((data[pos] >> 3) & 1) != 0;
+		} else if ((obu_type == 3 /* OBU_FRAME_HEADER */ || obu_type == 6 /* OBU_FRAME */) && obu_size >= 1) {
+			if (reduced_still_picture)
+				return true;
+			const uint8_t b0 = data[pos];
+			const bool show_existing_frame = (b0 & 0x80) != 0;
+			if (!show_existing_frame) {
+				const uint8_t frame_type = (b0 >> 5) & 0x03;
+				const bool show_frame = ((b0 >> 4) & 1) != 0;
+				if (frame_type == 0 /* KEY_FRAME */ && show_frame)
+					return true;
+			}
+		}
+
+		pos += obu_size;
+	}
+
+	return false;
+}
+
 static void handle_first_packet(struct qsv_encoder *enc, AVPacket *av_pkt)
 {
 	if (enc->codec == QSV_CODEC_AV1) {
@@ -911,7 +983,8 @@ static bool qsv_encode(void *data, struct encoder_frame *frame, struct encoder_p
 			packet->keyframe = obs_hevc_keyframe(packet->data, packet->size) ||
 					   !!(enc->pkt->flags & AV_PKT_FLAG_KEY);
 		} else {
-			packet->keyframe = !!(enc->pkt->flags & AV_PKT_FLAG_KEY);
+			packet->keyframe = qsv_av1_keyframe(packet->data, packet->size) ||
+					   !!(enc->pkt->flags & AV_PKT_FLAG_KEY);
 		}
 
 		*received_packet = true;
